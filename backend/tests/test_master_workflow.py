@@ -310,39 +310,63 @@ class TestInMemoryValidation:
 
 
 # ==============================================================================
-# PART 9: LLM VALIDATION CORRECTION LOOP TESTS
+# PART 9: DETERMINISTIC WRAPPER TEMPLATE VALIDATION TESTS
 # ==============================================================================
 class TestLLMCorrectionLoop:
 
     @pytest.mark.asyncio
     async def test_correction_loop_halts_after_max_attempts(self):
+        """Verifies current deterministic wrapper input-validation contract."""
         gemini_svc = GeminiService()
-        # Mock gemini to return invalid code repeatedly missing the extraction annotation
-        invalid_code = """
-        @EndUserText.label: 'Invalid'
-        define view entity ZC_Bad as select from I_SalesOrder {
-            key SalesOrder
+        res = await gemini_svc.generate_wrapper_with_correction_loop(
+            requirement="Extract sales",
+            selected_views=["I_SalesOrder"],
+            mappings=[{"business_field": "SalesOrder", "cds_view": "I_SalesOrder", "actual_field": "SalesOrder"}],
+            join_paths=[],
+            max_attempts=3,
+        )
+        assert res["success"] is False
+        assert res["valid"] is False
+        assert res["status"] == "INPUT_VALIDATION_FAILED"
+        assert isinstance(res["errors"], list) and len(res["errors"]) >= 3
+
+    @pytest.mark.asyncio
+    async def test_deterministic_wrapper_template_succeeds_with_valid_inputs(self):
+        """Verifies deterministic single-source wrapper generation without live SAP calls."""
+        gemini_svc = GeminiService()
+        source_ddl = """
+        @VDM.viewType: #BASIC
+        define view entity I_SalesOrder as select from vbak {
+            key vbeln as SalesOrder
         }
         """
-        gen_mock = AsyncMock(return_value={
-            "result": {"code": invalid_code},
-            "valid": False,
-        })
-        regen_mock = AsyncMock(return_value={
-            "result": {"code": invalid_code},
-        })
-        with patch.object(gemini_svc, "generate_cds_code", gen_mock), \
-             patch.object(gemini_svc, "regenerate_code", regen_mock):
+        from src.core.exceptions import SAPNotFoundError
+
+        mock_client = MagicMock()
+        mock_client.get_ddl_source = AsyncMock(side_effect=[source_ddl, SAPNotFoundError("Z_SO_EXTRACT")])
+        mock_client.aclose = AsyncMock()
+
+        with patch("src.services.gemini_service.SAPADTClient", return_value=mock_client), \
+             patch("src.services.gemini_service._indexed_sql_view_names", return_value=set()):
             res = await gemini_svc.generate_wrapper_with_correction_loop(
-                requirement="Extract sales",
+                requirement="Extract sales orders",
                 selected_views=["I_SalesOrder"],
                 mappings=[{"business_field": "SalesOrder", "cds_view": "I_SalesOrder", "actual_field": "SalesOrder"}],
-                join_paths=[],
-                max_attempts=3,
+                artifact_name="Z_SO_EXTRACT",
+                wrapper_label="Sales Order Extraction Wrapper",
+                sql_view_name="ZSOEXTRACT",
             )
-            assert res["attempts"] == 3
-            assert res["validation"]["valid"] is False
-            assert res["status"] == "FAILED_VALIDATION"
+
+        assert res["success"] is True
+        assert res["valid"] is True
+        assert res["status"] == "STATIC_VALIDATION_PASSED"
+        assert res["attempts"] == 1
+        assert res["artifact_name"] == "Z_SO_EXTRACT"
+        assert res["sql_view_name"] == "ZSOEXTRACT"
+        assert "enabled: true" in res["code"]
+        assert "delta.changeDataCapture.automatic: true" in res["code"]
+        assert "define view Z_SO_EXTRACT" in res["code"]
+        assert "as select from I_SalesOrder" in res["code"]
 
 
 # ==============================================================================
@@ -435,13 +459,137 @@ class TestPostActivationExtractionConfirmation:
         assert act_res.post_activation_status == "EXTRACTION_ENABLED_VERIFIED"
 
 
+def _create_lineage_fixture_db(db_path) -> str:
+    """Create a small deterministic SQLite catalog covering BASIC/NULL/non-BASIC/parameterized views."""
+    basic_ddl = """
+    @VDM.viewType: #BASIC
+    define view entity {name} as select from {table} {{
+        key vbeln as SalesOrder
+    }}
+    """
+    composite_ddl = """
+    @VDM.viewType: #COMPOSITE
+    define view entity {name} as select from {table} {{
+        key vbeln as SalesOrder
+    }}
+    """
+    consumption_ddl = """
+    @VDM.viewType: #CONSUMPTION
+    define view entity {name} as select from {table} {{
+        key vbeln as SalesOrder
+    }}
+    """
+    param_basic_ddl = """
+    @VDM.viewType: #BASIC
+    define view entity {name}
+      with parameters P_KeyDate : dats
+      as select from {table} {{
+        key vbeln as SalesOrder
+    }}
+    """
+
+    conn = sqlite3.connect(str(db_path))
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE cds_views (
+            cds_name TEXT PRIMARY KEY,
+            label TEXT,
+            domain TEXT,
+            grain TEXT,
+            source_code TEXT,
+            parent_name TEXT,
+            source_type TEXT,
+            package TEXT,
+            application_component TEXT,
+            vdm_view_type TEXT,
+            is_parameterized INTEGER DEFAULT 0
+        )
+    """)
+    c.execute("""
+        CREATE TABLE cds_joins (
+            cds_name TEXT,
+            left_entity TEXT,
+            right_entity TEXT,
+            join_type TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE cds_associations (
+            cds_name TEXT,
+            target_entity TEXT,
+            association_name TEXT,
+            cardinality TEXT,
+            on_condition TEXT
+        )
+    """)
+
+    rows = [
+        # Explicit BASIC on VBAK -> MUST BE INCLUDED
+        ("I_VB_EXPLICIT_BASIC", "Explicit Basic", "Sales", "Header", basic_ddl.format(name="I_VB_EXPLICIT_BASIC", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", "BASIC", 0),
+        # Explicit non-BASIC (COMPOSITE) on VBAK -> MUST BE EXCLUDED
+        ("I_VB_EXPLICIT_COMP", "Explicit Composite", "Sales", "Header", composite_ddl.format(name="I_VB_EXPLICIT_COMP", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", "COMPOSITE", 0),
+        # NULL vdm_view_type with #BASIC DDL on VBAK -> MUST BE INCLUDED
+        ("I_VB_NULL_BASIC", "Null Basic", "Sales", "Header", basic_ddl.format(name="I_VB_NULL_BASIC", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # NULL vdm_view_type with #CONSUMPTION DDL on VBAK -> MUST BE EXCLUDED
+        ("C_VB_NULL_CONS", "Null Consumption", "Sales", "Header", consumption_ddl.format(name="C_VB_NULL_CONS", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # NULL vdm_view_type with #COMPOSITE DDL on VBAK -> MUST BE EXCLUDED
+        ("I_VB_NULL_COMP", "Null Composite", "Sales", "Header", composite_ddl.format(name="I_VB_NULL_COMP", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # NULL vdm_view_type with empty source_code on VBAK -> MUST BE EXCLUDED (never assume BASIC)
+        ("I_VB_NULL_EMPTY", "Null Empty Source", "Sales", "Header", "", "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # NULL vdm_view_type with parameterized #BASIC DDL on VBAK -> MUST BE EXCLUDED
+        ("I_VB_NULL_PARAM", "Null Param Basic", "Sales", "Header", param_basic_ddl.format(name="I_VB_NULL_PARAM", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # Explicit is_parameterized=1 even with vdm_view_type='BASIC' -> MUST BE EXCLUDED
+        ("I_VB_FLAG_PARAM", "Flag Param Basic", "Sales", "Header", basic_ddl.format(name="I_VB_FLAG_PARAM", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", "BASIC", 1),
+        # Shared BASIC view connecting VBAK (parent_name) and VBAP (join) with NULL vdm_view_type -> MUST BE IN combined_views
+        ("I_SO_SHARED_BASIC", "Shared Basic", "Sales", "Item", basic_ddl.format(name="I_SO_SHARED_BASIC", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # Shared non-BASIC view connecting VBAK and VBAP -> MUST BE EXCLUDED from combined_views
+        ("C_SO_SHARED_CONS", "Shared Consumption", "Sales", "Item", consumption_ddl.format(name="C_SO_SHARED_CONS", table="vbak"), "VBAK", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # VBAP-only BASIC view (association target VBAK excluded by non-BASIC)
+        ("I_SO_ITEM_BASIC", "Item Basic", "Sales", "Item", basic_ddl.format(name="I_SO_ITEM_BASIC", table="vbap"), "VBAP", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+        # Join-only BASIC view targeting VBAP (source_code classified from NULL)
+        ("I_ITEM_ASSOC_BASIC", "Assoc Basic", "Sales", "Item", basic_ddl.format(name="I_ITEM_ASSOC_BASIC", table="lips"), "LIPS", "CDS View Entity", "VDM_SD", "SD-SLS", None, 0),
+    ]
+    c.executemany(
+        "INSERT INTO cds_views VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    c.executemany(
+        "INSERT INTO cds_joins VALUES (?, ?, ?, ?)",
+        [
+            ("I_SO_SHARED_BASIC", "I_SO_SHARED_BASIC", "VBAP", "INNER JOIN"),
+            ("C_SO_SHARED_CONS", "C_SO_SHARED_CONS", "VBAP", "INNER JOIN"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO cds_associations VALUES (?, ?, ?, ?, ?)",
+        [
+            ("I_ITEM_ASSOC_BASIC", "VBAP", "_SalesOrderItem", "[0..1]", "Item = Item"),
+            ("C_VB_NULL_CONS", "VBAP", "_SalesOrderItem", "[0..1]", "Item = Item"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return str(db_path)
+
+
+def _mock_extraction_client():
+    mock_sap_client = MagicMock()
+    mock_sap_client.get_extraction_metadata_records = AsyncMock(return_value={
+        "success": True,
+        "is_complete": True,
+        "records": {},
+    })
+    return mock_sap_client
+
+
 class TestTableLineageStrictBasic:
     """Tests that search by table (table lineage) strictly returns non-parameterized BASIC views only."""
 
     @pytest.mark.asyncio
-    async def test_single_table_lineage_returns_strictly_basic_views(self):
-        service = CDSDiscoveryService()
-        res = await service.get_table_lineage("VBAK")
+    async def test_single_table_lineage_returns_strictly_basic_views(self, tmp_path):
+        db_path = _create_lineage_fixture_db(tmp_path / "test_sap_cds.db")
+        service = CDSDiscoveryService(db_path=db_path)
+        res = await service.get_table_lineage("VBAK", sap_client=_mock_extraction_client())
 
         assert res["basic_cds_enforced"] is True
         assert res["classification_filter"] == "BASIC_ONLY"
@@ -449,56 +597,61 @@ class TestTableLineageStrictBasic:
         assert res["total_matches"] > 0
         assert len(res["sources"]) > 0
 
-        # Verify all sources are strictly BASIC and non-parameterized
-        for s in res["sources"]:
-            assert s.get("classification") == "BASIC", f"Expected BASIC, got {s.get('classification')} for {s['cds_name']}"
-            assert s.get("is_basic") is True
-            assert s.get("is_parameterized") is False
-            assert s.get("vdm_view_type") == "BASIC"
-            assert "Verified @VDM.viewType: #BASIC" in s.get("classification_evidence", "")
+        source_names = {s["cds_name"] for s in res["sources"]}
+        assert source_names == {"I_VB_EXPLICIT_BASIC", "I_VB_NULL_BASIC", "I_SO_SHARED_BASIC"}
 
-        # Verify all joins are strictly BASIC and non-parameterized
-        for j in res.get("joins", []):
-            assert j.get("classification") == "BASIC", f"Expected BASIC, got {j.get('classification')} for {j['cds_name']}"
-            assert j.get("is_basic") is True
-            assert j.get("is_parameterized") is False
-            assert j.get("vdm_view_type") == "BASIC"
+        # Explicitly verify excluded views never leak in
+        all_returned_names = (
+            source_names
+            | {j["cds_name"] for j in res.get("joins", [])}
+            | {a["cds_name"] for a in res.get("associations", [])}
+        )
+        for excluded in ("I_VB_EXPLICIT_COMP", "C_VB_NULL_CONS", "I_VB_NULL_COMP", "I_VB_NULL_EMPTY", "I_VB_NULL_PARAM", "I_VB_FLAG_PARAM"):
+            assert excluded not in all_returned_names
 
-        # Verify all associations are strictly BASIC and non-parameterized
-        for a in res.get("associations", []):
-            assert a.get("classification") == "BASIC", f"Expected BASIC, got {a.get('classification')} for {a['cds_name']}"
-            assert a.get("is_basic") is True
-            assert a.get("is_parameterized") is False
-            assert a.get("vdm_view_type") == "BASIC"
-
-        # Cross-verify: None of the views are COMPOSITE, CONSUMPTION, PARAMETERIZED, or UNKNOWN
-        all_returned_names = {s["cds_name"] for s in res["sources"]} | {j["cds_name"] for j in res["joins"]} | {a["cds_name"] for a in res["associations"]}
-        with service._get_db() as conn:
-            c = conn.cursor()
-            placeholders = ",".join("?" for _ in all_returned_names)
-            c.execute(f"SELECT DISTINCT vdm_view_type, is_parameterized FROM cds_views WHERE cds_name IN ({placeholders})", list(all_returned_names))
-            db_types = c.fetchall()
-            for row in db_types:
-                assert row["vdm_view_type"] == "BASIC", f"Non-BASIC view found in table lineage: {row['vdm_view_type']}"
-                assert not row["is_parameterized"], f"Parameterized view found in table lineage: {row['is_parameterized']}"
+        for item in res["sources"] + res.get("joins", []) + res.get("associations", []):
+            assert item.get("classification") == "BASIC"
+            assert item.get("is_basic") is True
+            assert item.get("is_parameterized") is False
+            assert item.get("vdm_view_type") == "BASIC"
+            assert "Verified @VDM.viewType: #BASIC" in item.get("classification_evidence", "")
 
     @pytest.mark.asyncio
-    async def test_multi_table_lineage_returns_strictly_basic_views(self):
-        service = CDSDiscoveryService()
-        res = await service.get_table_lineage("VBAK, VBAP")
+    async def test_multi_table_lineage_returns_strictly_basic_views(self, tmp_path):
+        db_path = _create_lineage_fixture_db(tmp_path / "test_sap_cds.db")
+        service = CDSDiscoveryService(db_path=db_path)
+        res = await service.get_table_lineage("VBAK, VBAP", sap_client=_mock_extraction_client())
 
         assert res["is_multi_table"] is True
         assert res["basic_cds_enforced"] is True
         assert res["classification_filter"] == "BASIC_ONLY"
-        assert res["total_combined_matches"] > 0
+        assert res["total_combined_matches"] == 1
 
-        # Verify all combined views are strictly BASIC and non-parameterized
+        combined_names = {cv["cds_name"] for cv in res["combined_views"]}
+        assert combined_names == {"I_SO_SHARED_BASIC"}
+        assert "C_SO_SHARED_CONS" not in combined_names
+
         for cv in res["combined_views"]:
-            assert cv.get("classification") == "BASIC", f"Expected BASIC, got {cv.get('classification')} for {cv['cds_name']}"
+            assert cv.get("classification") == "BASIC"
             assert cv.get("is_basic") is True
             assert cv.get("is_parameterized") is False
             assert cv.get("vdm_view_type") == "BASIC"
             assert "Verified @VDM.viewType: #BASIC" in cv.get("classification_evidence", "")
+
+    @pytest.mark.asyncio
+    async def test_empty_table_lineage_returns_zero_matches(self, tmp_path):
+        db_path = _create_lineage_fixture_db(tmp_path / "test_sap_cds.db")
+        service = CDSDiscoveryService(db_path=db_path)
+        res = await service.get_table_lineage("", sap_client=_mock_extraction_client())
+
+        assert res["basic_cds_enforced"] is True
+        assert res["classification_filter"] == "BASIC_ONLY"
+        assert res["vdm_view_type"] == "BASIC"
+        assert res["total_matches"] == 0
+        assert res["sources"] == []
+        assert res["joins"] == []
+        assert res["associations"] == []
+        assert res["combined_views"] == []
 
     @pytest.mark.asyncio
     async def test_empty_table_lineage_payload_has_basic_enforcement_metadata(self):

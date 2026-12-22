@@ -51,10 +51,18 @@ class ReviewRequestChangesPayload(BaseModel):
     summary="Fetches active CTS workbench transport requests from SAP DEV (alias)",
 )
 async def list_active_transports():
+    from src.config import get_settings
     from src.sap.adt_client import SAPADTClient
-    client = SAPADTClient()
+
+    settings = get_settings()
+    if not settings.SAP_CONNECTOR_ENABLED or settings.SAP_CONNECTOR_TYPE != "adt":
+        return []
+
+    client = SAPADTClient(settings)
     try:
         return await client.get_transport_requests()
+    except SAPConnectorError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     finally:
         await client.aclose()
 

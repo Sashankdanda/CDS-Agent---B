@@ -56,9 +56,11 @@ HEURISTIC_SAP_VOCABULARY: Dict[str, List[str]] = {
     "deliverydocument": ["vbeln_vl", "delivery", "outbounddelivery"],
 
     # Measures, Quantities & Currencies
-    "netamount": ["netwr", "totalnetamount", "netvalue", "amount", "netprice"],
+    "netamount": ["netwr", "totalnetamount", "netvalue", "amount", "netprice", "revenue", "salesrevenue", "netrevenue"],
     "grossamount": ["brtwr", "totalgrossamount", "grossvalue", "grossprice"],
     "taxamount": ["mwsbp", "taxvalue", "tax"],
+    "costamount": ["wavwr", "cogs", "costofgoodssold", "cost", "totalcost"],
+    "returnsindicator": ["retpo", "isreturnsitem", "returnindicator", "returnsflag"],
     "currency": ["waerk", "transactioncurrency", "currencycode", "doccurrency", "currencykey"],
     "quantity": ["menge", "orderquantity", "salesquantity", "billedquantity", "orderqty"],
     "unitofmeasure": ["meins", "vrkme", "baseunit", "salesunit", "uom", "unit"],
@@ -69,6 +71,27 @@ HEURISTIC_SAP_VOCABULARY: Dict[str, List[str]] = {
     "documentdate": ["bldat", "docdate"],
     "postingdate": ["budat", "postdate"],
 }
+
+
+def get_exact_synonym_cluster(term: str) -> Set[str]:
+    """Returns canonicalized synonyms strictly via exact membership in HEURISTIC_SAP_VOCABULARY.
+
+    Unlike ``get_synonym_cluster``, this never expands via partial substring overlap
+    (e.g. ``salesorder`` will never pull in ``salesorderitem`` synonyms).
+    """
+    c_term = canonicalize(term)
+    if not c_term:
+        return set()
+
+    cluster: Set[str] = set()
+    for std_term, synonyms in HEURISTIC_SAP_VOCABULARY.items():
+        std_canon = canonicalize(std_term)
+        syn_canons = {canonicalize(s) for s in synonyms if s}
+        all_members = syn_canons | {std_canon}
+        if c_term in all_members:
+            cluster.update(all_members)
+
+    return cluster
 
 
 def get_synonym_cluster(term: str) -> Set[str]:

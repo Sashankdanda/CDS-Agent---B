@@ -6,17 +6,20 @@ and evidence-grounded validation.
 """
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.config import get_settings
+from src.core.exceptions import SAPConnectorError
 from src.logging_config import logger
 from src.models.domain import WorkflowStatus
 from src.sap.adt_client import SAPADTClient
@@ -26,10 +29,17 @@ from src.services.cds_classifier import cds_classifier, CDSClassificationType
 from src.services.extraction_wrapper_policy import can_create_extraction_wrapper
 from src.services.normalizer import (
     canonicalize,
+    extract_structured_requirement,
+    get_exact_synonym_cluster,
     get_synonym_cluster,
     resolve_domain_from_sap_metadata,
     HEURISTIC_SAP_VOCABULARY,
 )
+
+DISCOVERY_CACHE_VERSION = "v4"
+MEMORY_CACHE_MAX_ENTRIES = 4
+SQLITE_CACHE_MAX_ENTRIES = 12
+SQLITE_CACHE_TTL_SECONDS = 24 * 3600
 
 
 class CDSDiscoveryService:
@@ -45,14 +55,130 @@ class CDSDiscoveryService:
 
         self.settings = get_settings()
         self._last_refresh = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-        # In-memory search cache (Section 42: Search Cache)
-        self._search_cache: Dict[str, Dict[str, Any]] = {}
+        self._restore_db_snapshot_if_needed()
+        # Tier-1 in-memory LRU cache (max 4 full discovery results)
+        self._search_cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         # In-memory relationship graph and graph metadata (Sections 15-17 & Section 19)
         self._relationship_graph: Optional[Dict[str, List[Dict[str, Any]]]] = None
         self._graph_metadata: Dict[str, Any] = {}
         # Authoritative Data Extraction Cache (I_DataExtractionEnabledView)
         self._extraction_metadata_cache: Optional[Dict[str, Any]] = None
         self._extraction_cache_timestamp: float = 0.0
+
+    def _restore_db_snapshot_if_needed(self) -> None:
+        """Restores local SQLite catalog from compressed sap_cds.db.gz if missing or empty."""
+        try:
+            gz_path = self.db_path.with_name(f"{self.db_path.name}.gz")
+            if not gz_path.is_file():
+                return
+            needs_restore = (not self.db_path.is_file()) or (self.db_path.stat().st_size == 0)
+            if not needs_restore:
+                try:
+                    with sqlite3.connect(str(self.db_path)) as conn:
+                        cur = conn.cursor()
+                        cur.execute("SELECT COUNT(*) FROM cds_views")
+                        needs_restore = (cur.fetchone()[0] == 0)
+                except sqlite3.Error:
+                    needs_restore = True
+            if needs_restore:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                with gzip.open(gz_path, "rb") as src, open(self.db_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                logger.info(f"Restored SQLite metadata catalog from snapshot: {gz_path}")
+        except Exception as exc:
+            logger.warning(f"Failed to restore SQLite catalog snapshot: {exc}")
+
+    def _ensure_discovery_cache_table(self, conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cds_discovery_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload BLOB NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+            """
+        )
+
+    def _get_cached_discovery(self, cache_key: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Two-tier cache lookup: Tier-1 in-memory LRU (max 4), Tier-2 SQLite gzip cache."""
+        if cache_key in self._search_cache:
+            self._search_cache.move_to_end(cache_key)
+            cached = json.loads(json.dumps(self._search_cache[cache_key]))
+            stats = cached.setdefault("search_statistics", {})
+            stats["from_cache"] = True
+            stats["cache_tier"] = "memory"
+            stats["cached_at"] = cached.get("cached_timestamp", "Recent")
+            return cached, "memory"
+
+        now = time.time()
+        try:
+            with self._get_db() as conn:
+                self._ensure_discovery_cache_table(conn)
+                row = conn.execute(
+                    "SELECT payload, expires_at FROM cds_discovery_cache WHERE cache_key = ?",
+                    (cache_key,),
+                ).fetchone()
+                if row:
+                    expires_at = float(row["expires_at"] or 0)
+                    if expires_at > now:
+                        raw_json = gzip.decompress(row["payload"]).decode("utf-8")
+                        cached = json.loads(raw_json)
+                        # Promote to Tier-1 LRU
+                        self._search_cache[cache_key] = cached
+                        self._search_cache.move_to_end(cache_key)
+                        while len(self._search_cache) > MEMORY_CACHE_MAX_ENTRIES:
+                            self._search_cache.popitem(last=False)
+                        returned = json.loads(raw_json)
+                        stats = returned.setdefault("search_statistics", {})
+                        stats["from_cache"] = True
+                        stats["cache_tier"] = "sqlite"
+                        stats["cached_at"] = returned.get("cached_timestamp", "Recent")
+                        return returned, "sqlite"
+                    conn.execute("DELETE FROM cds_discovery_cache WHERE cache_key = ?", (cache_key,))
+                    conn.commit()
+        except Exception as exc:
+            logger.debug(f"SQLite discovery cache lookup skipped: {exc}")
+
+        return None, None
+
+    def _set_cached_discovery(self, cache_key: str, payload: Dict[str, Any]) -> None:
+        """Persists discovery payload into Tier-1 memory LRU (max 4) and Tier-2 SQLite (max 12)."""
+        self._search_cache[cache_key] = payload
+        self._search_cache.move_to_end(cache_key)
+        while len(self._search_cache) > MEMORY_CACHE_MAX_ENTRIES:
+            self._search_cache.popitem(last=False)
+
+        now = time.time()
+        expires_at = now + SQLITE_CACHE_TTL_SECONDS
+        try:
+            compressed = gzip.compress(json.dumps(payload).encode("utf-8"))
+            with self._get_db() as conn:
+                self._ensure_discovery_cache_table(conn)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO cds_discovery_cache (cache_key, payload, created_at, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (cache_key, compressed, now, expires_at),
+                )
+                # Prune expired rows
+                conn.execute("DELETE FROM cds_discovery_cache WHERE expires_at <= ?", (now,))
+                # Keep only the most recent SQLITE_CACHE_MAX_ENTRIES rows
+                conn.execute(
+                    """
+                    DELETE FROM cds_discovery_cache
+                    WHERE cache_key NOT IN (
+                        SELECT cache_key FROM cds_discovery_cache
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (SQLITE_CACHE_MAX_ENTRIES,),
+                )
+                conn.commit()
+        except Exception as exc:
+            logger.debug(f"SQLite discovery cache write skipped: {exc}")
 
     @staticmethod
     def is_standard_cds(cds_name: str, package: Optional[str] = None) -> bool:
@@ -154,6 +280,7 @@ class CDSDiscoveryService:
             c.execute("SELECT COUNT(*) FROM cds_views_fts")
             fts_count = c.fetchone()[0]
             c.execute("SELECT COUNT(*) FROM cds_views")
+            views_count = c.fetchone()[0]
             if fts_count < views_count:
                 c.execute("""
                     INSERT OR REPLACE INTO cds_views_fts(rowid, cds_name, label, package, application_component, domain)
@@ -163,6 +290,13 @@ class CDSDiscoveryService:
         except Exception as fts_err:
             logger.debug(f"FTS5 initialization notice: {fts_err}")
             conn.commit()
+
+        # Ensure two-tier discovery cache table exists
+        try:
+            self._ensure_discovery_cache_table(conn)
+            conn.commit()
+        except Exception as cache_err:
+            logger.debug(f"Discovery cache table notice: {cache_err}")
 
         # Fast B-Tree Expression Indexes for sub-millisecond Lineage queries
         try:
@@ -404,6 +538,13 @@ class CDSDiscoveryService:
             self._last_refresh = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
             # Invalidate cache upon metadata refresh
             self._search_cache.clear()
+            try:
+                with self._get_db() as cconn:
+                    self._ensure_discovery_cache_table(cconn)
+                    cconn.execute("DELETE FROM cds_discovery_cache")
+                    cconn.commit()
+            except Exception:
+                pass
             self._relationship_graph = None
             self._graph_metadata.clear()
             self._extraction_metadata_cache = None
@@ -479,13 +620,13 @@ class CDSDiscoveryService:
                 vname = r["cds_name"]
                 found_names.add(vname.upper())
                 c.execute(
-                    "SELECT fieldname, field_label, data_type, is_key FROM cds_fields WHERE cds_name = ?",
+                    "SELECT fieldname, field_label, data_type, is_key FROM cds_fields WHERE UPPER(cds_name) = UPPER(?)",
                     (vname,),
                 )
                 fields = [dict(f) for f in c.fetchall()]
 
                 c.execute(
-                    "SELECT association_name, target_entity, cardinality FROM cds_associations WHERE cds_name = ?",
+                    "SELECT association_name, target_entity, cardinality FROM cds_associations WHERE UPPER(cds_name) = UPPER(?)",
                     (vname,),
                 )
                 associations = [dict(a) for a in c.fetchall()]
@@ -561,8 +702,8 @@ class CDSDiscoveryService:
                             logger.debug(f"Dynamic field cache error: {cache_err}")
 
                         enriched_item = {
-                            "cds_name": meta.name,
-                            "description": meta.description or meta.name,
+                            "cds_name": meta.view_name,
+                            "description": meta.description or meta.view_name,
                             "domain": dom,
                             "grain": "Entity",
                             "source_type": "CDS View Entity",
@@ -577,8 +718,8 @@ class CDSDiscoveryService:
                             matched_res.update(enriched_item)
                         else:
                             results.insert(0, enriched_item)
-                except Exception as exc:
-                    logger.debug(f"Direct ADT query for {q} returned no object: {exc}")
+                except (SAPConnectorError, TimeoutError, OSError) as exc:
+                    logger.warning(f"Direct ADT query for {q} failed or returned no object: {exc}")
 
         return results
 
@@ -702,6 +843,25 @@ class CDSDiscoveryService:
         }
 
         with self._get_db() as conn:
+            # Per-call memoization to avoid re-classifying identical DDL source code.
+            basic_classification_cache: Dict[str, bool] = {}
+
+            def _is_basic_row(row: sqlite3.Row, vname: Optional[str]) -> bool:
+                if not vname:
+                    return False
+                if row["is_parameterized"]:
+                    return False
+                vdm_type = row["vdm_view_type"]
+                if vdm_type is not None:
+                    return str(vdm_type).strip().upper() == "BASIC"
+                cache_key = vname.upper()
+                if cache_key in basic_classification_cache:
+                    return basic_classification_cache[cache_key]
+                src = row["source_code"]
+                is_verified = bool(src and src.strip() and cds_classifier.is_basic(src, vname))
+                basic_classification_cache[cache_key] = is_verified
+                return is_verified
+
             # Helper to query lineage for a single table with CDS-enabled enforcement
             def _query_single_table(tbl: str):
                 c = conn.cursor()
@@ -720,18 +880,15 @@ class CDSDiscoveryService:
                     SELECT l.view_name, l.parent, l.level, v.label, v.domain, v.source_type, v.package, v.application_component, v.source_code, v.vdm_view_type, v.is_parameterized
                     FROM lineage l
                     JOIN cds_views v ON UPPER(l.view_name) = UPPER(v.cds_name)
-                    WHERE +v.vdm_view_type = 'BASIC'
-                      AND (+v.is_parameterized = 0 OR v.is_parameterized IS NULL)
+                    WHERE (v.vdm_view_type = 'BASIC' OR v.vdm_view_type IS NULL)
+                      AND (v.is_parameterized = 0 OR v.is_parameterized IS NULL)
                     ORDER BY l.level, l.view_name
                 """, (tbl,))
                 sources = []
                 source_names = set()
                 for r in c.fetchall():
                     vname = r["view_name"]
-                    is_basic = (r["vdm_view_type"] == "BASIC") and not r["is_parameterized"]
-                    if not is_basic and r["source_code"]:
-                        is_basic = cds_classifier.is_basic(r["source_code"], vname)
-                    if not is_basic:
+                    if not _is_basic_row(r, vname):
                         continue
                     if vname and vname.upper() not in source_names:
                         source_names.add(vname.upper())
@@ -760,16 +917,13 @@ class CDSDiscoveryService:
                     SELECT cds_name, parent_name, label, domain, source_type, package, application_component, source_code, vdm_view_type, is_parameterized
                     FROM cds_views
                     WHERE UPPER(parent_name) = ?
-                      AND +vdm_view_type = 'BASIC'
-                      AND (+is_parameterized = 0 OR is_parameterized IS NULL)
+                      AND (vdm_view_type = 'BASIC' OR vdm_view_type IS NULL)
+                      AND (is_parameterized = 0 OR is_parameterized IS NULL)
                     LIMIT 100
                 """, (tbl,))
                 for r in c.fetchall():
                     vname = r["cds_name"]
-                    is_basic = (r["vdm_view_type"] == "BASIC") and not r["is_parameterized"]
-                    if not is_basic and r["source_code"]:
-                        is_basic = cds_classifier.is_basic(r["source_code"], vname)
-                    if not is_basic:
+                    if not _is_basic_row(r, vname):
                         continue
                     if vname and vname.upper() not in source_names:
                         source_names.add(vname.upper())
@@ -795,13 +949,17 @@ class CDSDiscoveryService:
 
                 # Direct children for comprehensive joins/associations
                 c.execute("""
-                    SELECT cds_name FROM cds_views 
+                    SELECT cds_name, vdm_view_type, is_parameterized, source_code FROM cds_views 
                     WHERE UPPER(parent_name) = ? 
-                      AND +vdm_view_type = 'BASIC' 
-                      AND (+is_parameterized = 0 OR is_parameterized IS NULL)
+                      AND (vdm_view_type = 'BASIC' OR vdm_view_type IS NULL)
+                      AND (is_parameterized = 0 OR is_parameterized IS NULL)
                     LIMIT 250
                 """, (tbl,))
-                direct_children = [r["cds_name"].upper() for r in c.fetchall() if r["cds_name"]]
+                direct_children = [
+                    r["cds_name"].upper()
+                    for r in c.fetchall()
+                    if r["cds_name"] and _is_basic_row(r, r["cds_name"])
+                ]
                 all_targets = list(dict.fromkeys([tbl] + direct_children))
                 placeholders = ",".join("?" for _ in all_targets)
 
@@ -812,18 +970,15 @@ class CDSDiscoveryService:
                     FROM cds_joins j
                     JOIN cds_views v ON UPPER(COALESCE(j.cds_name, j.left_entity)) = UPPER(v.cds_name)
                     WHERE UPPER(j.right_entity) IN ({placeholders})
-                      AND +v.vdm_view_type = 'BASIC'
-                      AND (+v.is_parameterized = 0 OR v.is_parameterized IS NULL)
+                      AND (v.vdm_view_type = 'BASIC' OR v.vdm_view_type IS NULL)
+                      AND (v.is_parameterized = 0 OR v.is_parameterized IS NULL)
                     LIMIT 200
                 """, all_targets)
                 joins = []
                 join_names = set()
                 for r in c.fetchall():
                     vname = r["left_entity"]
-                    is_basic = (r["vdm_view_type"] == "BASIC") and not r["is_parameterized"]
-                    if not is_basic and r["source_code"]:
-                        is_basic = cds_classifier.is_basic(r["source_code"], vname)
-                    if not is_basic:
+                    if not _is_basic_row(r, vname):
                         continue
                     if vname and vname.upper() not in join_names:
                         join_names.add(vname.upper())
@@ -853,18 +1008,15 @@ class CDSDiscoveryService:
                     FROM cds_associations a
                     JOIN cds_views v ON UPPER(a.cds_name) = UPPER(v.cds_name)
                     WHERE UPPER(a.target_entity) IN ({placeholders})
-                      AND +v.vdm_view_type = 'BASIC'
-                      AND (+v.is_parameterized = 0 OR v.is_parameterized IS NULL)
+                      AND (v.vdm_view_type = 'BASIC' OR v.vdm_view_type IS NULL)
+                      AND (v.is_parameterized = 0 OR v.is_parameterized IS NULL)
                     LIMIT 200
                 """, all_targets)
                 assocs = []
                 assoc_names = set()
                 for r in c.fetchall():
                     vname = r["cds_name"]
-                    is_basic = (r["vdm_view_type"] == "BASIC") and not r["is_parameterized"]
-                    if not is_basic and r["source_code"]:
-                        is_basic = cds_classifier.is_basic(r["source_code"], vname)
-                    if not is_basic:
+                    if not _is_basic_row(r, vname):
                         continue
                     if vname and vname.upper() not in assoc_names:
                         assoc_names.add(vname.upper())
@@ -969,17 +1121,14 @@ class CDSDiscoveryService:
                     SELECT cds_name, label, domain, package, source_type, parent_name, source_code, vdm_view_type, is_parameterized 
                     FROM cds_views 
                     WHERE UPPER(cds_name) = ?
-                      AND +vdm_view_type = 'BASIC'
-                      AND (+is_parameterized = 0 OR is_parameterized IS NULL)
+                      AND (vdm_view_type = 'BASIC' OR vdm_view_type IS NULL)
+                      AND (is_parameterized = 0 OR is_parameterized IS NULL)
                 """, (vname,))
                 v_info = c.fetchone()
                 if not v_info:
                     continue
 
-                is_basic = (v_info["vdm_view_type"] == "BASIC") and not v_info["is_parameterized"]
-                if not is_basic and v_info["source_code"]:
-                    is_basic = cds_classifier.is_basic(v_info["source_code"], vname)
-                if not is_basic:
+                if not _is_basic_row(v_info, vname):
                     continue
 
                 table_roles = {}
@@ -1078,20 +1227,20 @@ class CDSDiscoveryService:
             view_row = c.fetchone()
             if view_row:
                 c.execute(
-                    "SELECT fieldname, field_label, data_type, is_key, source FROM cds_fields WHERE cds_name = ?",
+                    "SELECT fieldname, field_label, data_type, is_key, source FROM cds_fields WHERE UPPER(cds_name) = UPPER(?)",
                     (view_row["cds_name"],),
                 )
                 fields = [dict(f) for f in c.fetchall()]
                 keys = [f["fieldname"] for f in fields if f.get("is_key")]
 
                 c.execute(
-                    "SELECT association_name, target_entity, cardinality, on_condition FROM cds_associations WHERE cds_name = ?",
+                    "SELECT association_name, target_entity, cardinality, on_condition FROM cds_associations WHERE UPPER(cds_name) = UPPER(?)",
                     (view_row["cds_name"],),
                 )
                 associations = [dict(a) for a in c.fetchall()]
 
                 c.execute(
-                    "SELECT left_entity, right_entity, join_type, left_fields, right_fields, cardinality, source_evidence FROM cds_joins WHERE left_entity = ? OR right_entity = ?",
+                    "SELECT left_entity, right_entity, join_type, left_fields, right_fields, cardinality, source_evidence FROM cds_joins WHERE UPPER(left_entity) = UPPER(?) OR UPPER(right_entity) = UPPER(?)",
                     (view_row["cds_name"], view_row["cds_name"]),
                 )
                 joins = [dict(j) for j in c.fetchall()]
@@ -1144,16 +1293,19 @@ class CDSDiscoveryService:
             ]
             pkg = meta.package or "SAP_STANDARD"
             app_comp = ""
+            adt_client = SAPADTClient(self.settings)
             try:
-                pmeta = await client.get_package_metadata(pkg)
+                pmeta = await adt_client.get_package_metadata(pkg)
                 app_comp = pmeta.get("application_component", "")
-            except Exception:
+            except (SAPConnectorError, TimeoutError, OSError):
                 pass
+            finally:
+                await adt_client.aclose()
             dom = resolve_domain_from_sap_metadata(package=pkg, application_component=app_comp)
 
             return {
-                "cds_name": meta.name,
-                "description": meta.description or meta.name,
+                "cds_name": meta.view_name,
+                "description": meta.description or meta.view_name,
                 "domain": dom,
                 "grain": "Entity",
                 "source_type": "CDS View Entity",
@@ -1168,7 +1320,7 @@ class CDSDiscoveryService:
                 "odata_annotation": "@OData.publish: true",
                 "data_source": "Live SAP S/4HANA DEV",
             }
-        except Exception as e:
+        except (SAPConnectorError, TimeoutError, OSError) as e:
             logger.warning(f"Could not fetch details for {clean_name}: {e}")
             return None
 
@@ -1277,78 +1429,111 @@ class CDSDiscoveryService:
         return details.get("source", "")
 
     @staticmethod
+    def _is_prefix_ambiguous(primary_canon: str, candidate_canon: str) -> bool:
+        """Returns True when one canonical token is a strict prefix of the other.
+
+        Prevents e.g. ``salesorder`` from matching ``salesorderitem`` (and vice versa),
+        while preserving exact matches and unrelated aliases such as ``vbeln``.
+        """
+        if not primary_canon or not candidate_canon or primary_canon == candidate_canon:
+            return False
+        return candidate_canon.startswith(primary_canon) or primary_canon.startswith(candidate_canon)
+
+    @staticmethod
     def _evaluate_field_match(
         spec: Dict[str, Any],
         fields: List[Dict[str, Any]],
         cds_view_name: str,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
-        """Evaluates whether a field specification is DIRECTly matched or DERIVED/CALCULATED via underlying concepts.
+        """Evaluates a field specification using strict three-tier matching.
 
-        Returns:
-            (matched_field_dict, evidence_dict, status_str, unresolved_dict)
-            status_str: 'DIRECT_VERIFIED', 'DERIVED_VERIFIED', 'DERIVED_UNRESOLVED', 'NOT_FOUND'
+        Tier 1: Exact canonical match (``DIRECT_VERIFIED`` / ``METADATA_VERIFIED``)
+                with prefix ambiguity guard. Zero partial substring matching.
+        Tier 2: Exact SAP synonym vocabulary membership match (``DIRECT_VERIFIED`` /
+                ``SYNONYM_VERIFIED``) for terms with len >= 3.
+        Tier 3: Derived / underlying-concept match (``DERIVED_VERIFIED`` /
+                ``DERIVED_UNRESOLVED``).
         """
-        view_fieldnames_lower = {f["fieldname"].lower(): f for f in fields}
-        view_labels_lower = {(f["field_label"] or "").lower(): f for f in fields}
+        view_fieldnames_canon: Dict[str, Dict[str, Any]] = {}
+        view_labels_canon: Dict[str, Dict[str, Any]] = {}
+        for f in fields:
+            fn_c = canonicalize(f.get("fieldname") or "")
+            if fn_c and fn_c not in view_fieldnames_canon:
+                view_fieldnames_canon[fn_c] = f
+            fl_c = canonicalize(f.get("field_label") or "")
+            if fl_c and fl_c not in view_labels_canon:
+                view_labels_canon[fl_c] = f
+
+        primary_name = (spec.get("name") or "").strip()
+        primary_canon = canonicalize(primary_name)
+        raw_variants = [v.strip() for v in (spec.get("variants") or []) if v and v.strip()]
+        if primary_name and primary_name not in raw_variants:
+            raw_variants.insert(0, primary_name)
+
+        # Ambiguity Guard: drop variants that are a strict prefix of the primary field name or vice versa
+        safe_variants: List[Tuple[str, str]] = []
+        seen_var_canons: Set[str] = set()
+        for var in raw_variants:
+            vc = canonicalize(var)
+            if not vc or vc in seen_var_canons:
+                continue
+            if primary_canon and CDSDiscoveryService._is_prefix_ambiguous(primary_canon, vc):
+                continue
+            seen_var_canons.add(vc)
+            safe_variants.append((var, vc))
 
         matched = None
         matched_variant = None
+        is_synonym = False
 
-        # 1. Try direct match
-        for var in spec["variants"]:
-            var_clean = var.lower().replace(" ", "").replace("_", "").replace("-", "")
-            for fn_clean, f_dict in view_fieldnames_lower.items():
-                clean_test = fn_clean.replace("_", "")
-                if var_clean == clean_test or var_clean in clean_test or clean_test in var_clean:
-                    matched = f_dict
-                    matched_variant = var
-                    break
-            if matched:
+        # Tier 1: Exact canonical match against fieldname first, then field_label
+        for var, var_canon in safe_variants:
+            if var_canon in view_fieldnames_canon:
+                matched = view_fieldnames_canon[var_canon]
+                matched_variant = var
                 break
-
-            for lbl_clean, f_dict in view_labels_lower.items():
-                if var.lower() in lbl_clean or lbl_clean in var.lower():
-                    matched = f_dict
-                    matched_variant = var
-                    break
-            if matched:
-                break
-
-        # 1B. Try semantic SAP technical synonym matching (Suggestion 3)
         if not matched:
-            field_synonyms = set()
-            for v in spec.get("variants", []):
-                field_synonyms.update(get_synonym_cluster(v))
-            field_synonyms.update(get_synonym_cluster(spec["name"]))
+            for var, var_canon in safe_variants:
+                if var_canon in view_labels_canon:
+                    matched = view_labels_canon[var_canon]
+                    matched_variant = var
+                    break
 
-            for syn in field_synonyms:
-                syn_canon = canonicalize(syn)
-                if not syn_canon or len(syn_canon) < 3:
+        # Tier 2: Exact synonym vocabulary membership match (len >= 3, no substring matching)
+        if not matched:
+            synonym_terms: List[str] = []
+            seen_syns: Set[str] = set()
+            lookup_terms = [primary_canon] + [vc for _, vc in safe_variants]
+            for term in lookup_terms:
+                if not term:
                     continue
-                for fn_lower, f_dict in view_fieldnames_lower.items():
-                    fn_canon = canonicalize(fn_lower)
-                    if syn_canon == fn_canon or (len(syn_canon) >= 4 and syn_canon in fn_canon) or (len(fn_canon) >= 4 and fn_canon in syn_canon):
-                        matched = f_dict
-                        matched_variant = f"{syn}"
-                        break
-                if matched:
-                    break
+                for syn in get_exact_synonym_cluster(term):
+                    if len(syn) < 3 or syn in seen_syns:
+                        continue
+                    if primary_canon and CDSDiscoveryService._is_prefix_ambiguous(primary_canon, syn):
+                        continue
+                    seen_syns.add(syn)
+                    synonym_terms.append(syn)
 
-                for lbl_lower, f_dict in view_labels_lower.items():
-                    lbl_canon = canonicalize(lbl_lower)
-                    if syn_canon in lbl_canon:
-                        matched = f_dict
-                        matched_variant = f"{syn}"
-                        break
-                if matched:
+            for syn_canon in synonym_terms:
+                if syn_canon in view_fieldnames_canon:
+                    matched = view_fieldnames_canon[syn_canon]
+                    matched_variant = syn_canon
+                    is_synonym = syn_canon not in seen_var_canons
                     break
+            if not matched:
+                for syn_canon in synonym_terms:
+                    if syn_canon in view_labels_canon:
+                        matched = view_labels_canon[syn_canon]
+                        matched_variant = syn_canon
+                        is_synonym = syn_canon not in seen_var_canons
+                        break
 
         if matched:
             cds_src = matched.get("cds_name") or cds_view_name
-            is_synonym = matched_variant not in spec.get("variants", [])
             ev_status = "SYNONYM_VERIFIED" if is_synonym else "METADATA_VERIFIED"
             evidence_msg = (
-                f"Verified in SAP ADT via synonym mapping ({spec['name']} ↔ {matched['fieldname']})"
+                f"Verified in SAP ADT via exact synonym mapping ({spec['name']} ↔ {matched['fieldname']})"
                 if is_synonym
                 else f"Verified in SAP ADT ({cds_src}.{matched['fieldname']})"
             )
@@ -1377,7 +1562,7 @@ class CDSDiscoveryService:
             }
             return (matched_entry, evidence_entry, "DIRECT_VERIFIED", None)
 
-        # 2. Try derived / calculated evaluation if applicable
+        # Tier 3: Derived / calculated evaluation via required underlying concepts
         underlying = spec.get("underlying_concepts", [])
         is_derived_type = spec.get("field_type") in ["DERIVED", "CALCULATED", "AGGREGATED", "FILTER/CONDITION"] or bool(underlying)
 
@@ -1386,10 +1571,11 @@ class CDSDiscoveryService:
             missing_concepts = []
 
             for concept in underlying:
-                c_vars = [concept, concept.replace(" ", "")]
+                c_canon = canonicalize(concept)
+                c_vars: List[str] = [concept]
                 c_lower = concept.lower()
                 if "amount" in c_lower or "open" in c_lower or "net" in c_lower or "receivable" in c_lower:
-                    c_vars.extend(["TotalNetAmount", "NetAmount", "NETWR", "NetValue", "Amount"])
+                    c_vars.extend(["TotalNetAmount", "NetAmount", "NETWR", "NetValue", "Amount", "AmountInCompanyCodeCurrency"])
                 elif "due" in c_lower:
                     c_vars.extend(["NetDueDate", "DueDate", "FAEDN", "BillingDocumentDate", "CreationDate"])
                 elif "posting" in c_lower or "date" in c_lower:
@@ -1397,22 +1583,29 @@ class CDSDiscoveryService:
                 elif "fiscal" in c_lower or "year" in c_lower:
                     c_vars.extend(["FiscalYear", "FiscalPeriod", "GJAHR", "PostingDate"])
 
-                c_matched = None
+                # Expand exact vocabulary synonyms for each concept term
+                c_candidates: List[str] = []
+                seen_cc: Set[str] = set()
                 for cv in c_vars:
-                    cv_clean = cv.lower().replace(" ", "").replace("_", "")
-                    for fn_clean, f_dict in view_fieldnames_lower.items():
-                        clean_test = fn_clean.replace("_", "")
-                        if cv_clean == clean_test or cv_clean in clean_test or clean_test in cv_clean:
-                            c_matched = f_dict
-                            break
-                    if c_matched:
+                    cv_c = canonicalize(cv)
+                    if cv_c and cv_c not in seen_cc:
+                        seen_cc.add(cv_c)
+                        c_candidates.append(cv_c)
+                    for syn in get_exact_synonym_cluster(cv):
+                        if len(syn) >= 3 and syn not in seen_cc:
+                            seen_cc.add(syn)
+                            c_candidates.append(syn)
+
+                c_matched = None
+                for cv_c in c_candidates:
+                    if cv_c in view_fieldnames_canon:
+                        c_matched = view_fieldnames_canon[cv_c]
                         break
-                    for lbl_clean, f_dict in view_labels_lower.items():
-                        if cv.lower() in lbl_clean or lbl_clean in cv.lower():
-                            c_matched = f_dict
+                if not c_matched:
+                    for cv_c in c_candidates:
+                        if cv_c in view_labels_canon:
+                            c_matched = view_labels_canon[cv_c]
                             break
-                    if c_matched:
-                        break
 
                 if c_matched:
                     c_view = c_matched.get("cds_name") or cds_view_name
@@ -1469,10 +1662,10 @@ class CDSDiscoveryService:
             }
             return (None, evidence_entry, "DERIVED_UNRESOLVED", unresolved_entry)
 
-        # 3. Not found
+        # Not found
         evidence_entry = {
             "business_field": spec["name"],
-            "search_variant": spec["variants"][0] if spec.get("variants") else spec["name"],
+            "search_variant": safe_variants[0][0] if safe_variants else spec["name"],
             "actual_field": "NOT_FOUND",
             "cds_view": cds_view_name,
             "source": "ADT Metadata",
@@ -1749,8 +1942,22 @@ class CDSDiscoveryService:
                 raw = r["on_condition_raw"] or ""
                 ev = r["source_evidence"] or "Verified SAP ADT Join"
 
-                lf = lfields.replace('["', "").replace('"]', "").split(".")[-1].strip() or "KeyField"
-                rf = rfields.replace('["', "").replace('"]', "").split(".")[-1].strip() or "KeyField"
+                def _first_join_field(raw_fields: str) -> str:
+                    text = (raw_fields or "").strip()
+                    if not text:
+                        return "KeyField"
+                    if text.startswith("["):
+                        try:
+                            parsed = json.loads(text)
+                            if isinstance(parsed, list) and parsed:
+                                return str(parsed[0]).split(".")[-1].strip() or "KeyField"
+                        except Exception:
+                            pass
+                    cleaned = text.replace('["', "").replace('"]', "").split(",")[0]
+                    return cleaned.strip().strip('"').split(".")[-1].strip() or "KeyField"
+
+                lf = _first_join_field(lfields)
+                rf = _first_join_field(rfields)
 
                 add_edge(
                     left,
@@ -1802,6 +2009,120 @@ class CDSDiscoveryService:
             "cds_with_associations": len(cds_with_assocs),
         }
         return self._relationship_graph
+
+    @staticmethod
+    def _is_kpi_spec(spec: Dict[str, Any]) -> bool:
+        """True when a field specification represents a KPI / calculated / derived / aggregated measure."""
+        ftype = str(spec.get("field_type") or "").upper()
+        cls_name = str(spec.get("classification") or "").lower()
+        calc_approach = str(spec.get("calculation_approach") or "").strip()
+        if ftype in {"CALCULATED", "AGGREGATED", "DERIVED"}:
+            return True
+        if "calculated" in cls_name or "kpi" in cls_name:
+            return True
+        if calc_approach and any(op in calc_approach for op in ("+", "-", "*", "/", "÷", "×", "SUM(", "AVG(", "COUNT(", "CASE ")):
+            return True
+        return False
+
+    @classmethod
+    def _build_group_breakdown(
+        cls,
+        path_views: List[str],
+        field_specs: List[Dict[str, Any]],
+        matched_fields: List[Dict[str, Any]],
+        missing_fields: List[str],
+        derived_verified: List[Dict[str, Any]],
+        derived_unresolved: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Builds per-view selected-field mapping, calculated KPI status, and true base gaps."""
+        fields_by_view: Dict[str, List[Dict[str, Any]]] = {vn: [] for vn in path_views}
+        view_canonical_map = {vn.upper(): vn for vn in path_views}
+
+        matched_by_name: Dict[str, Dict[str, Any]] = {}
+        for m in matched_fields:
+            bname = str(m.get("business_field") or "")
+            if bname:
+                matched_by_name[bname] = m
+            # Only attribute physical/direct fields (or derived fields verified on a specific view)
+            src_view = str(m.get("cds_view") or (path_views[0] if path_views else "")).strip()
+            canonical_v = view_canonical_map.get(src_view.upper(), src_view)
+            fields_by_view.setdefault(canonical_v, []).append({
+                "business_field": bname,
+                "actual_field": m.get("actual_field") or "",
+                "field_label": m.get("field_label") or bname,
+                "data_type": m.get("data_type") or "",
+                "is_key": bool(m.get("is_key")),
+                "evidence_status": m.get("evidence_status") or "",
+                "coverage_type": m.get("coverage_type") or "DIRECT",
+            })
+
+        unresolved_by_name = {
+            str(u.get("business_field") or ""): u
+            for u in (derived_unresolved or [])
+            if u.get("business_field")
+        }
+        derived_verified_by_name = {
+            str(d.get("business_field") or ""): d
+            for d in (derived_verified or [])
+            if d.get("business_field")
+        }
+
+        calculated_measures: List[Dict[str, Any]] = []
+        missing_kpis: List[str] = []
+        kpi_name_set: Set[str] = set()
+
+        for spec in field_specs:
+            if not cls._is_kpi_spec(spec):
+                continue
+            s_name = spec["name"]
+            kpi_name_set.add(s_name)
+            dv = derived_verified_by_name.get(s_name)
+            du = unresolved_by_name.get(s_name)
+            m_direct = matched_by_name.get(s_name)
+
+            if dv:
+                status = "COMPUTABLE_FROM_GROUP"
+                verified_ops = list(dv.get("underlying_verified") or [])
+                missing_ops: List[str] = []
+            elif m_direct:
+                status = "DIRECTLY_IN_VIEW"
+                verified_ops = [f"{m_direct.get('cds_view', '')}.{m_direct.get('actual_field', '')}".strip(".")]
+                missing_ops = []
+            elif du:
+                status = "NEEDS_OPERANDS"
+                verified_ops = list(du.get("verified_concepts") or [])
+                missing_ops = list(du.get("missing_concepts") or [])
+                missing_kpis.append(s_name)
+            else:
+                status = "CUBE_CALCULATION_REVIEW"
+                verified_ops = []
+                missing_ops = list(spec.get("underlying_concepts") or [])
+                missing_kpis.append(s_name)
+
+            calculated_measures.append({
+                "name": s_name,
+                "field_type": spec.get("field_type") or "CALCULATED",
+                "classification": spec.get("classification") or "Calculated Measure",
+                "formula": spec.get("calculation_approach") or "",
+                "underlying_concepts": list(spec.get("underlying_concepts") or []),
+                "status": status,
+                "verified_operands": verified_ops,
+                "missing_operands": missing_ops,
+            })
+
+        missing_base_fields = [mf for mf in missing_fields if mf not in kpi_name_set]
+        computable_kpi_count = sum(
+            1 for km in calculated_measures if km["status"] in ("COMPUTABLE_FROM_GROUP", "DIRECTLY_IN_VIEW")
+        )
+
+        return {
+            "fields_by_view": fields_by_view,
+            "calculated_measures": calculated_measures,
+            "missing_base_fields": missing_base_fields,
+            "missing_kpis": missing_kpis,
+            "kpi_count": len(calculated_measures),
+            "computable_kpi_count": computable_kpi_count,
+        }
 
     def _build_multi_cds_candidate(
         self,
@@ -1899,6 +2220,15 @@ class CDSDiscoveryService:
             )
         synthesized_join_sql = "\n".join(sql_clauses)
 
+        breakdown = self._build_group_breakdown(
+            path_views=path_views,
+            field_specs=field_specs,
+            matched_fields=combined_matched,
+            missing_fields=combined_missing,
+            derived_verified=combined_derived_verified,
+            derived_unresolved=combined_derived_unresolved,
+        )
+
         return {
             "id": f"multi:{':'.join(path_views)}",
             "cds_name": combined_name,
@@ -1915,6 +2245,12 @@ class CDSDiscoveryService:
             "total_required": total_req,
             "matched_fields": combined_matched,
             "missing_fields": combined_missing,
+            "missing_base_fields": breakdown["missing_base_fields"],
+            "missing_kpis": breakdown["missing_kpis"],
+            "fields_by_view": breakdown["fields_by_view"],
+            "calculated_measures": breakdown["calculated_measures"],
+            "kpi_count": breakdown["kpi_count"],
+            "computable_kpi_count": breakdown["computable_kpi_count"],
             "type": "Multi CDS",
             "is_single_cds_coverage": False,
             "cds_enabled": True,
@@ -2088,13 +2424,78 @@ class CDSDiscoveryService:
                 re.search(r"\b(delta|cdc|change[\s_-]*data[\s_-]*capture)\b", requirement_text, re.IGNORECASE)
             )
 
+        # Normalize selected_domains and auto-append domain keywords from requirement_text
+        effective_domains: List[str] = [
+            d.strip() for d in (selected_domains or []) if d and str(d).strip()
+        ]
+        seen_dom_upper = {d.upper() for d in effective_domains}
+        req_lower = (requirement_text or "").lower()
+        domain_keyword_map = [
+            (r"\b(purchas\w*|procure\w*|purchase\s+order\w*|supplier\w*|vendor\w*|ekko|ekpo|eban)\b", "Sourcing & Procurement"),
+            (r"\b(sales\s+order\w*|vbak|vbap|billing|vbrk|vbrp)\b", "Sales & Distribution"),
+            (r"\b(general\s+ledger|journal\s+entr\w*|acdoca|bkpf|bseg|accounts?\s+(?:payable|receivable))\b", "Finance (FI/CO)"),
+            (r"\b(inventory|material\s+document\w*|matdoc|mseg|goods\s+movement\w*)\b", "Inventory"),
+            (r"\b(production\s+order\w*|manufacturing|afko|afpo)\b", "Manufacturing & Production"),
+        ]
+        for pat, dom_label in domain_keyword_map:
+            if re.search(pat, req_lower) and dom_label.upper() not in seen_dom_upper:
+                # Only auto-append when no domains were passed, or for purchasing/procurement keywords per agent spec
+                if not selected_domains or dom_label == "Sourcing & Procurement":
+                    effective_domains.append(dom_label)
+                    seen_dom_upper.add(dom_label.upper())
+        selected_domains = effective_domains if effective_domains else None
+
+        # If required_fields are omitted, extract via Gemini with deterministic domain-keyword fallback
+        input_fields: List[Dict[str, Any]] = list(required_fields or [])
+        if not input_fields and (requirement_text or "").strip():
+            try:
+                from src.services.gemini_service import GeminiService
+                gemini_svc = GeminiService()
+                llm_res = await gemini_svc.extract_fields_and_variants(
+                    business_requirement=requirement_text.strip(),
+                    business_domains=selected_domains,
+                )
+                extracted_list = (
+                    (llm_res.get("result") or {}).get("fields")
+                    if isinstance(llm_res, dict)
+                    else None
+                )
+                if isinstance(extracted_list, list) and extracted_list:
+                    input_fields = extracted_list
+            except Exception as exc:
+                logger.debug(f"Discovery auto field extraction via LLM skipped: {exc}")
+
+            if not input_fields:
+                structured = extract_structured_requirement(requirement_text.strip())
+                input_fields = [
+                    {"name": concept, "variants": [concept]}
+                    for concept in structured.all_requested_concepts
+                ]
+
         # Build normalized field specifications with semantic classification & underlying concepts
         field_specs = []
-        for rf in required_fields:
-            name = rf.get("name", "").strip()
-            variants = [v.strip() for v in rf.get("variants", []) if v.strip()]
-            if name and name not in variants:
-                variants.insert(0, name)
+        for rf in input_fields:
+            name = str(rf.get("name", "")).strip()
+            if not name:
+                continue
+            primary_canon = canonicalize(name)
+            raw_variants = [str(v).strip() for v in (rf.get("variants") or []) if str(v).strip()]
+            variants: List[str] = []
+            seen_v: Set[str] = set()
+            for v in [name] + raw_variants:
+                vc = canonicalize(v)
+                if not vc or vc in seen_v:
+                    continue
+                if primary_canon and self._is_prefix_ambiguous(primary_canon, vc):
+                    continue
+                seen_v.add(vc)
+                variants.append(v)
+
+            # Enrich only the variants list with exact vocabulary synonyms (keep supplied name authoritative)
+            for syn in sorted(get_exact_synonym_cluster(name)):
+                if len(syn) >= 3 and syn not in seen_v and not self._is_prefix_ambiguous(primary_canon, syn):
+                    seen_v.add(syn)
+                    variants.append(syn)
 
             ftype = rf.get("field_type")
             if not ftype:
@@ -2108,7 +2509,7 @@ class CDSDiscoveryService:
                 else:
                     ftype = "DIRECT"
 
-            underlying = rf.get("underlying_concepts") or []
+            underlying = list(rf.get("underlying_concepts") or [])
             if not underlying:
                 name_l = name.lower()
                 if "overdue" in name_l:
@@ -2116,35 +2517,45 @@ class CDSDiscoveryService:
                 elif "fiscal" in name_l or "year" in name_l:
                     underlying = ["Posting Date", "Fiscal Year"]
 
-            field_specs.append({
+            spec_entry: Dict[str, Any] = {
                 "name": name,
                 "variants": variants,
                 "field_type": ftype,
                 "underlying_concepts": underlying,
                 "calculation_approach": rf.get("calculation_approach", ""),
-            })
+            }
+            if rf.get("semantic_type"):
+                spec_entry["semantic_type"] = rf.get("semantic_type")
+            if rf.get("classification"):
+                spec_entry["classification"] = rf.get("classification")
+            field_specs.append(spec_entry)
 
         if not field_specs:
             return {"error": "No required fields provided for discovery."}
 
         total_req = len(field_specs)
 
-        # Check Cache (Section 42: Search Cache)
+        # Two-Tier Deterministic Cache Lookup (memory LRU max 4 -> SQLite gzip max 12)
         cache_key_data = {
-            "req": requirement_text.strip().lower(),
-            "fields": sorted([f["name"] + ":" + ",".join(f["variants"]) for f in field_specs]),
+            "cache_version": DISCOVERY_CACHE_VERSION,
+            "fields": sorted([
+                f["name"].lower()
+                + "|" + f["field_type"]
+                + "|" + ",".join(sorted(v.lower() for v in f["variants"]))
+                + "|" + ",".join(sorted(u.lower() for u in f["underlying_concepts"]))
+                for f in field_specs
+            ]),
             "mode": search_mode,
-            "domains": sorted(selected_domains or []),
+            "domains": sorted(d.lower() for d in (selected_domains or [])),
             "extraction_enabled": filter_extraction,
             "delta_support": filter_delta,
             "standard_only": standard_only,
         }
         cache_key = hashlib.sha256(json.dumps(cache_key_data, sort_keys=True).encode("utf-8")).hexdigest()
-        if use_cache and cache_key in self._search_cache:
-            cached_result = dict(self._search_cache[cache_key])
-            cached_result["search_statistics"]["from_cache"] = True
-            cached_result["search_statistics"]["cached_at"] = cached_result.get("cached_timestamp", "Recent")
-            return cached_result
+        if use_cache:
+            cached_result, _tier = self._get_cached_discovery(cache_key)
+            if cached_result is not None:
+                return cached_result
 
         # Pre-fetch authoritative extraction metadata from I_DataExtractionEnabledView
         extraction_meta = await self.get_authoritative_extraction_metadata(sap_client=sap_client)
@@ -2174,10 +2585,18 @@ class CDSDiscoveryService:
                 associations_indexed_count = 0
 
             # Strict CDS filtering: Query only verified BASIC, non-parameterized CDS views
+            # Also exclude obvious consumption/cube/query naming when vdm_view_type is NULL
             c.execute("""
                 SELECT cds_name, label, domain, grain, source_type, package, application_component, source_code, vdm_view_type, is_parameterized 
                 FROM cds_views 
-                WHERE (vdm_view_type = 'BASIC' OR vdm_view_type IS NULL) AND (is_parameterized = 0 OR is_parameterized IS NULL)
+                WHERE (vdm_view_type = 'BASIC' OR (
+                        vdm_view_type IS NULL
+                        AND UPPER(cds_name) NOT LIKE 'C_%'
+                        AND UPPER(cds_name) NOT LIKE '%CUBE'
+                        AND UPPER(cds_name) NOT LIKE '%QUERY'
+                        AND UPPER(cds_name) NOT LIKE '%QRY'
+                    ))
+                  AND (is_parameterized = 0 OR is_parameterized IS NULL)
             """)
             views = [dict(row) for row in c.fetchall()]
 
@@ -2264,6 +2683,7 @@ class CDSDiscoveryService:
                                 return None
 
                     fetch_results = await asyncio.gather(*(fetch_and_cache(vn) for vn in top_to_fetch), return_exceptions=True)
+                    new_assocs_ingested = False
                     for item in fetch_results:
                         if isinstance(item, tuple) and item:
                             v_name, meta = item
@@ -2281,14 +2701,25 @@ class CDSDiscoveryService:
                                     "INSERT OR REPLACE INTO cds_fields (cds_name, fieldname, field_label, data_type, is_key, source) VALUES (?, ?, ?, ?, ?, ?)",
                                     (v_name, f.name, f.description or f.name, f.data_type or f.abap_type, 1 if f.is_key else 0, "LIVE_ADT"),
                                 )
+                            v_up_key = v_name.upper()
                             for a in meta.associations:
                                 c.execute(
                                     "INSERT OR REPLACE INTO cds_associations (cds_name, target_entity, association_name, cardinality, on_condition) VALUES (?, ?, ?, ?, ?)",
                                     (v_name, a.target_entity, a.name, a.cardinality, a.on_condition),
                                 )
+                                associations_by_view.setdefault(v_up_key, []).append({
+                                    "association_name": a.name,
+                                    "target_entity": a.target_entity,
+                                    "cardinality": a.cardinality,
+                                    "on_condition": a.on_condition,
+                                })
+                                new_assocs_ingested = True
                             fields_by_view[v_name] = new_fields
-                            fields_by_view[v_name.upper()] = new_fields
+                            fields_by_view[v_up_key] = new_fields
                     conn.commit()
+                    if new_assocs_ingested:
+                        self._relationship_graph = None
+                        self._graph_metadata.clear()
                 except Exception as dyn_err:
                     logger.debug(f"Progressive on-demand field fetch notice: {dyn_err}")
 
@@ -2303,18 +2734,16 @@ class CDSDiscoveryService:
                 v["keys"] = [f["fieldname"] for f in v_fields if f.get("is_key")]
                 views_with_fields.append(v)
 
-            # Inverted index for O(1) alternative suggestions
+            # Inverted index for O(1) exact alternative suggestions (field_name/label -> [(cds_name, label)])
             field_to_views: Dict[str, List[Tuple[str, str]]] = {}
             for v in views_with_fields:
                 if v["fields"]:
                     for f in v["fields"]:
-                        fn = f["fieldname"].lower().replace("_", "")
-                        fl = (f["field_label"] or "").lower()
-                        for k in [fn, fl]:
+                        fn = canonicalize(f.get("fieldname") or "")
+                        fl = canonicalize(f.get("field_label") or "")
+                        for k in (fn, fl):
                             if k:
-                                if k not in field_to_views:
-                                    field_to_views[k] = []
-                                field_to_views[k].append((v["cds_name"], v["label"]))
+                                field_to_views.setdefault(k, []).append((v["cds_name"], v["label"]))
 
             # Evaluate views that have fields, deduped by name, filtered by selected_domains if specified
             seen_single_names = set()
@@ -2373,23 +2802,33 @@ class CDSDiscoveryService:
                 else:
                     group = "Low Coverage"
 
-                # Find verified alternative CDS views for missing fields (O(1) lookup)
+                # Find verified alternative CDS views for missing fields (O(1) exact inverted index lookup)
                 alternatives = []
                 if coverage_pct > 0 and missing_fields:
+                    spec_lookup = {s["name"]: s for s in field_specs}
                     for mf in missing_fields:
-                        mf_clean = mf.lower().replace(" ", "").replace("_", "")
-                        for k, vlist in field_to_views.items():
-                            if mf_clean in k:
-                                for alt_vname, alt_vlabel in vlist:
-                                    if alt_vname != v["cds_name"]:
-                                        alternatives.append({
-                                            "missing_field": mf,
-                                            "suggested_cds": alt_vname,
-                                            "description": alt_vlabel,
-                                        })
-                                        break
-                                if alternatives and alternatives[-1]["missing_field"] == mf:
+                        mf_spec = spec_lookup.get(mf, {"name": mf, "variants": [mf]})
+                        mf_primary = canonicalize(mf)
+                        lookup_keys: List[str] = []
+                        seen_lk: Set[str] = set()
+                        for cand_term in [mf] + list(mf_spec.get("variants") or []):
+                            tc = canonicalize(cand_term)
+                            if tc and tc not in seen_lk and not self._is_prefix_ambiguous(mf_primary, tc):
+                                seen_lk.add(tc)
+                                lookup_keys.append(tc)
+                        found_alt = False
+                        for lk in lookup_keys:
+                            for alt_vname, alt_vlabel in field_to_views.get(lk, []):
+                                if alt_vname != v["cds_name"]:
+                                    alternatives.append({
+                                        "missing_field": mf,
+                                        "suggested_cds": alt_vname,
+                                        "description": alt_vlabel,
+                                    })
+                                    found_alt = True
                                     break
+                            if found_alt:
+                                break
 
                 pkg = v.get("package") or "SAP_STANDARD"
                 app_comp = v.get("application_component") or ""
@@ -2413,10 +2852,19 @@ class CDSDiscoveryService:
                     cand_released = rec.get("is_sap_released", False)
                     cand_ext_desc = rec.get("description", "")
                 else:
-                    cand_ext_status = "VERIFIED_NOT_ENABLED" if ext_success else "UNVERIFIED"
+                    cand_ext_status = "VERIFIED_NOT_ENABLED" if (ext_success and ext_complete) else "UNVERIFIED"
                     cand_delta = False
                     cand_released = False
                     cand_ext_desc = ""
+
+                s_breakdown = self._build_group_breakdown(
+                    path_views=[v["cds_name"]],
+                    field_specs=field_specs,
+                    matched_fields=matched_fields,
+                    missing_fields=missing_fields,
+                    derived_verified=derived_verified,
+                    derived_unresolved=derived_unresolved,
+                )
 
                 candidate_entry = {
                     "id": f"single:{v['cds_name']}",
@@ -2434,6 +2882,12 @@ class CDSDiscoveryService:
                     "total_required": total_req,
                     "matched_fields": matched_fields,
                     "missing_fields": missing_fields,
+                    "missing_base_fields": s_breakdown["missing_base_fields"],
+                    "missing_kpis": s_breakdown["missing_kpis"],
+                    "fields_by_view": s_breakdown["fields_by_view"],
+                    "calculated_measures": s_breakdown["calculated_measures"],
+                    "kpi_count": s_breakdown["kpi_count"],
+                    "computable_kpi_count": s_breakdown["computable_kpi_count"],
                     "type": "Single CDS",
                     "is_single_cds_coverage": (coverage_pct >= 100.0),
                     "cds_enabled": True,
@@ -2502,10 +2956,10 @@ class CDSDiscoveryService:
                 view_matches[v_up] = v_matches
                 view_field_evals[v_up] = v_evals
 
-            # Base single-CDS candidates to expand from (must have >0 matched fields)
+            # Base single-CDS candidates to expand from (must have 0 < matched_count < total_req and exist in graph)
             base_candidates_to_expand = [
                 cand for cand in single_cds_results
-                if cand.get("matched_count", 0) > 0 and cand["cds_name"].upper() in graph
+                if 0 < cand.get("matched_count", 0) < total_req and cand["cds_name"].upper() in graph
             ]
 
             multi_cds_candidates = []
@@ -2545,7 +2999,7 @@ class CDSDiscoveryService:
                         nbr_up = edge["target_upper"]
 
                         # Cycle detection: visited check on path
-                        if nbr_up in [p.upper() for p in path_views]:
+                        if nbr_up in {p.upper() for p in path_views}:
                             rejected_paths_count += 1
                             rejected_reasons["cycle_detected"] += 1
                             continue
@@ -2615,7 +3069,141 @@ class CDSDiscoveryService:
                             if new_depth == 1:
                                 queue.append((nbr_up, new_path_views, new_path_edges, curr_matched))
 
-        # Attach independently verified extraction evidence to every CDS in each candidate.
+            # Stage 2B: Greedy Set-Cover Composition ("satisfy all fields")
+            # When bounded BFS still leaves uncovered fields, build a maximum-coverage
+            # group across ALL standard BASIC views (preferring graph-connected -> domain-matched
+            # -> cross-domain views) so every satisfiable field is assigned a real CDS view.
+            best_bfs_matched = 0
+            best_seed_views: List[str] = []
+            best_seed_edges: List[Dict[str, Any]] = []
+            best_seed_matched: Set[str] = set()
+            if multi_cds_candidates:
+                top_bfs = max(
+                    multi_cds_candidates,
+                    key=lambda c: (c.get("coverage_pct", 0), 1 if c.get("domain_match") else 0, -len(c.get("views") or [])),
+                )
+                best_bfs_matched = int(top_bfs.get("matched_count") or 0)
+                best_seed_views = list(top_bfs.get("views") or [])
+                best_seed_matched = {
+                    str(m.get("business_field") or "")
+                    for m in (top_bfs.get("matched_fields") or [])
+                    if m.get("business_field")
+                }
+                for jp in (top_bfs.get("join_path") or []):
+                    best_seed_edges.append({
+                        "source": jp.get("left_view", ""),
+                        "target": jp.get("right_view", ""),
+                        "left_field": jp.get("left_field", "KeyField"),
+                        "right_field": jp.get("right_field", "KeyField"),
+                        "relationship_type": jp.get("relationship_type", "Association"),
+                        "association_name": jp.get("association_name"),
+                        "join_type": jp.get("join_type", "LEFT OUTER JOIN"),
+                        "cardinality": jp.get("cardinality", "1..*"),
+                        "evidence": jp.get("evidence", "Verified SAP ADT Association"),
+                    })
+            elif single_cds_results:
+                top_single = max(
+                    single_cds_results,
+                    key=lambda c: (c.get("coverage_pct", 0), 1 if c.get("domain_match") else 0),
+                )
+                best_bfs_matched = int(top_single.get("matched_count") or 0)
+                best_seed_views = [top_single["cds_name"]]
+                best_seed_matched = set(view_matches.get(top_single["cds_name"].upper(), set()))
+
+            if best_seed_views and len(best_seed_matched) < total_req:
+                sc_views = list(best_seed_views)
+                sc_edges = list(best_seed_edges)
+                sc_matched = set(best_seed_matched)
+                sc_upper_set = {vn.upper() for vn in sc_views}
+                used_cross_view_edge = False
+                max_set_cover_views = 8
+
+                while len(sc_matched) < total_req and len(sc_views) < max_set_cover_views:
+                    best_pick = None
+                    best_pick_key = (0, 0, 0, 0)
+                    best_pick_edge = None
+
+                    for v_up, v_matched in view_matches.items():
+                        if v_up in sc_upper_set or not v_matched:
+                            continue
+                        gain_set = v_matched - sc_matched
+                        if not gain_set:
+                            continue
+                        v_obj = views_by_upper.get(v_up)
+                        if not v_obj or not v_obj.get("fields"):
+                            continue
+                        if standard_only and not self.is_standard_cds(v_up, v_obj.get("package")):
+                            continue
+
+                        # Check if directly connected to any view already in the set-cover group
+                        conn_edge = None
+                        for existing_up in sc_upper_set:
+                            for e in graph.get(existing_up, []):
+                                if e.get("target_upper") == v_up:
+                                    conn_edge = e
+                                    break
+                            if conn_edge:
+                                break
+
+                        v_pkg = v_obj.get("package") or "SAP_STANDARD"
+                        v_comp = v_obj.get("application_component") or ""
+                        v_dom = v_obj.get("domain") or resolve_domain_from_sap_metadata(package=v_pkg, application_component=v_comp)
+                        dom_ok = 1 if (not selected_domains or self._check_domain_affinity(v_dom, v_comp, selected_domains)) else 0
+                        is_connected = 1 if conn_edge is not None else 0
+                        is_basic_bonus = 1 if str(v_obj.get("vdm_view_type") or "").upper() == "BASIC" else 0
+                        score_key = (len(gain_set), is_connected, dom_ok, is_basic_bonus)
+                        if score_key > best_pick_key:
+                            best_pick_key = score_key
+                            best_pick = v_obj
+                            best_pick_edge = conn_edge
+
+                    if best_pick is None:
+                        break
+
+                    pick_name = best_pick["cds_name"]
+                    pick_up = pick_name.upper()
+                    if best_pick_edge is not None:
+                        sc_edges.append(best_pick_edge)
+                    else:
+                        used_cross_view_edge = True
+                        sc_edges.append({
+                            "source": sc_views[0],
+                            "target": pick_name,
+                            "left_field": "KeyField",
+                            "right_field": "KeyField",
+                            "relationship_type": "Cross-View (Review Key)",
+                            "association_name": None,
+                            "join_type": "LEFT OUTER JOIN",
+                            "cardinality": "0..1",
+                            "evidence": "Added by greedy set-cover to satisfy remaining field(s); confirm join key in Model Review.",
+                        })
+
+                    sc_views.append(pick_name)
+                    sc_upper_set.add(pick_up)
+                    sc_matched |= view_matches.get(pick_up, set())
+
+                sc_comb_key = tuple(sorted(v.upper() for v in sc_views))
+                if len(sc_matched) > best_bfs_matched and sc_comb_key not in seen_view_combinations:
+                    seen_view_combinations.add(sc_comb_key)
+                    sc_entry = self._build_multi_cds_candidate(
+                        sc_views,
+                        sc_edges,
+                        sc_matched,
+                        field_specs,
+                        views_by_upper,
+                        view_field_evals,
+                        selected_domains=selected_domains,
+                    )
+                    sc_entry["is_set_cover"] = True
+                    sc_entry["requires_join_review"] = used_cross_view_edge
+                    if used_cross_view_edge:
+                        sc_entry["join_status"] = "Join Required (Cross-View Review)"
+                        sc_entry["description"] = f"Maximum-coverage group ({sc_entry['coverage_pct']}%): {' ⟕ '.join(sc_views)}"
+                    multi_cds_candidates.append(sc_entry)
+                    all_candidates.append(sc_entry)
+
+        # Attach independently verified extraction evidence to every CDS in each candidate
+        # and tag ALL multi-view candidates consistently (even when filter_extraction is False).
         source_by_view = {
             str(view.get("cds_name", "")).strip().upper(): view.get("source_code") or ""
             for view in views
@@ -2633,6 +3221,42 @@ class CDSDiscoveryService:
                 for name in component_names
                 if name and name.strip()
             ]
+
+        for m_cand in multi_cds_candidates:
+            comp_views = m_cand.get("views") or [v.strip() for v in m_cand["cds_name"].split("+")]
+            all_in_catalog = bool(comp_views) and all(c_name.strip().upper() in ext_records for c_name in comp_views)
+            all_delta_ok = all_in_catalog and all(
+                bool(ext_records[c_name.strip().upper()].get("delta_cdc_supported"))
+                for c_name in comp_views
+            )
+            all_released = all_in_catalog and all(
+                bool(ext_records[c_name.strip().upper()].get("is_sap_released"))
+                for c_name in comp_views
+            )
+            if all_in_catalog and (not filter_delta or all_delta_ok):
+                m_cand["extraction_status"] = "VERIFIED_ENABLED"
+                m_cand["data_extraction_enabled"] = True
+                m_cand["delta_cdc_supported"] = all_delta_ok
+                m_cand["is_sap_released_view"] = all_released
+                m_cand["extraction_details"] = (
+                    f"All {len(comp_views)} constituent view(s) verified in I_DataExtractionEnabledView"
+                    + (" with Delta CDC." if all_delta_ok else ".")
+                )
+            elif ext_success and ext_complete:
+                m_cand["extraction_status"] = "VERIFIED_NOT_ENABLED"
+                m_cand["data_extraction_enabled"] = False
+                m_cand["delta_cdc_supported"] = all_delta_ok
+                m_cand["is_sap_released_view"] = all_released
+                m_cand["extraction_details"] = (
+                    "One or more constituent views are not enabled in complete I_DataExtractionEnabledView catalog"
+                    + (" or lack Delta CDC support." if (all_in_catalog and filter_delta and not all_delta_ok) else ".")
+                )
+            else:
+                m_cand["extraction_status"] = "UNVERIFIED"
+                m_cand["data_extraction_enabled"] = False
+                m_cand["delta_cdc_supported"] = False
+                m_cand["is_sap_released_view"] = False
+                m_cand["extraction_details"] = "Extraction status unverified (I_DataExtractionEnabledView incomplete or unavailable)."
 
         # Apply Authoritative Data Extraction Filtering from I_DataExtractionEnabledView
         extraction_stats = {
@@ -2696,8 +3320,31 @@ class CDSDiscoveryService:
                     multi_cds_candidates = filtered_multi
                     all_candidates = single_cds_results + multi_cds_candidates
 
-        # Presentation sort: Rank by coverage descending, then domain match, then single CDS
-        all_candidates.sort(key=lambda x: (x["coverage_pct"], 1 if x.get("domain_match") else 0, x["type"] == "Single CDS"), reverse=True)
+        # Sort surviving single, multi, and combined candidate lists deterministically (never truncate)
+        single_cds_results.sort(
+            key=lambda x: (
+                x["coverage_pct"],
+                1 if x.get("domain_match") else 0,
+                1 if x.get("extraction_status") == "VERIFIED_ENABLED" else 0,
+            ),
+            reverse=True,
+        )
+        multi_cds_candidates.sort(
+            key=lambda x: (
+                x["coverage_pct"],
+                1 if x.get("domain_match") else 0,
+                -int(x.get("join_count") or len(x.get("join_path") or [])),
+            ),
+            reverse=True,
+        )
+        all_candidates.sort(
+            key=lambda x: (
+                x["coverage_pct"],
+                1 if x.get("domain_match") else 0,
+                1 if x["type"] == "Single CDS" else 0,
+            ),
+            reverse=True,
+        )
 
         full_coverage_candidates = [c for c in all_candidates if c["coverage_pct"] >= 100.0]
         high_coverage_candidates = [c for c in all_candidates if 70.0 <= c["coverage_pct"] < 100.0]
@@ -2724,6 +3371,7 @@ class CDSDiscoveryService:
 
         if ext_first_candidates:
             best_ext = ext_first_candidates[0]
+            verified_names = [m["business_field"] for m in best_ext.get("matched_fields", [])]
             solution_summary = {
                 "solution_type": "EXISTING_EXTRACTION_ENABLED_CDS",
                 "headline": "EXISTING EXTRACTION-ENABLED CDS AVAILABLE",
@@ -2732,8 +3380,12 @@ class CDSDiscoveryService:
                 "custom_wrapper_required": False,
                 "cds": best_ext["cds_name"],
                 "coverage": 100.0,
+                "join_path": [],
+                "eligible_basic_source_views": [best_ext["cds_name"]],
+                "source_field_coverage": {best_ext["cds_name"]: verified_names},
+                "missing_fields": [],
                 "message": f"Existing SAP CDS view '{best_ext['cds_name']}' satisfies 100% of required fields with data extraction enabled. Direct reuse approved without custom wrapper creation.",
-                "verified_fields": [m["business_field"] for m in best_ext.get("matched_fields", [])],
+                "verified_fields": verified_names,
                 "requires_create": False,
                 "do_not_generate_new_code": True,
                 "do_not_create_new_object": True,
@@ -2748,6 +3400,9 @@ class CDSDiscoveryService:
                 "custom_wrapper_required": False,
                 "cds": [],
                 "coverage": 0.0,
+                "join_path": [],
+                "eligible_basic_source_views": [],
+                "source_field_coverage": {},
                 "missing_fields": [f.get("name", str(f)) if isinstance(f, dict) else str(f) for f in field_specs],
                 "message": (
                     f"Extraction-enabled CDS discovery found no eligible solution. Authoritative metadata from I_DataExtractionEnabledView excluded non-extraction views. {extraction_stats.get('error') or ''}".strip()
@@ -2843,6 +3498,9 @@ class CDSDiscoveryService:
                     "custom_wrapper_required": False,
                     "cds": [],
                     "coverage": 0.0,
+                    "join_path": [],
+                    "eligible_basic_source_views": [],
+                    "source_field_coverage": {},
                     "missing_fields": missing_fields_list,
                     "message": why_insufficient,
                     "requires_create": False,
@@ -2888,6 +3546,7 @@ class CDSDiscoveryService:
                 "join_paths_checked": join_paths_evaluated,
                 "metadata_source": "ADT",
                 "from_cache": False,
+                "cache_tier": "none",
                 "extraction_filtering": extraction_stats,
             },
             "candidates": all_candidates,
@@ -2898,8 +3557,9 @@ class CDSDiscoveryService:
             "cached_timestamp": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
         }
 
-        # Save to Cache
-        self._search_cache[cache_key] = result_payload
+        # Save to Two-Tier Cache (Tier-1 memory LRU max 4 + Tier-2 SQLite gzip max 12)
+        if use_cache:
+            self._set_cached_discovery(cache_key, result_payload)
 
         return result_payload
 

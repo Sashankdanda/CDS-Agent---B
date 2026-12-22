@@ -121,8 +121,22 @@ class Settings(BaseSettings):
 
     # Gemini semantic mapping (API key must come from environment/.env)
     GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), description="Gemini API key")
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.6-flash"
+    GEMINI_FALLBACK_MODELS: Union[str, List[str]] = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.5-pro",
+        "gemini-3.0-flash",
+        "gemini-2.5-flash",
+    ]
     GEMINI_TIMEOUT_SECONDS: int = 20
+
+    @field_validator("GEMINI_FALLBACK_MODELS", mode="before")
+    @classmethod
+    def assemble_gemini_fallback_models(cls, v: Union[str, List[str]]) -> List[str]:
+        if isinstance(v, str):
+            return [i.strip() for i in v.split(",") if i.strip()]
+        return v
 
     # Agent Orchestration Settings
     AGENT_MAX_ITERATIONS: int = 10

@@ -439,6 +439,10 @@ class SAPADTClient:
             httpcore.ReadError,
         )
 
+    TIMEOUT_ERRORS = (httpx.TimeoutException,)
+    if httpcore is not None:
+        TIMEOUT_ERRORS = (httpx.TimeoutException, httpcore.TimeoutException)
+
     async def _send_request(
         self,
         method: str,
@@ -459,6 +463,18 @@ class SAPADTClient:
                 resp = await client.request(method, path, **kwargs)
                 await resp.aread()  # Fully consume response stream
                 return resp
+            except self.TIMEOUT_ERRORS as e:
+                clean_path = self._sanitize_url_for_logging(path)
+                logger.error(
+                    "SAP ADT request timed out on %s %s (%s: %s)",
+                    method,
+                    clean_path,
+                    type(e).__name__,
+                    e,
+                )
+                raise SAPConnectionError(
+                    f"Connection to SAP timed out on {clean_path}: {type(e).__name__}"
+                ) from e
             except self.TRANSIENT_CONNECTION_ERRORS as e:
                 clean_path = self._sanitize_url_for_logging(path)
                 if attempts <= max_retries:
@@ -672,6 +688,90 @@ class SAPADTClient:
 
         return None
 
+    async def check_connectivity_detailed(self) -> Dict[str, Any]:
+        """Run the read-only ADT smoke test and return exact sanitized failure diagnostics."""
+        try:
+            self._validate_config()
+        except SAPConfigurationError as e:
+            logger.warning("SAP connectivity smoke test aborted: %s", e)
+            return {"connected": False, "status_code": None, "error_type": "CONFIG", "detail": str(e)}
+
+        path = "/sap/bc/adt/repository/informationsystem/search"
+        params: Dict[str, Any] = {
+            "operation": "quickSearch",
+            "query": "I_SalesOrder",
+            "maxResults": "1",
+        }
+        if self.settings.SAP_SEND_CLIENT_PARAM and self.settings.SAP_CLIENT:
+            params["sap-client"] = self.settings.SAP_CLIENT
+
+        try:
+            self._assert_zero_write_policy("GET", path, params)
+        except SAPSecurityError as e:
+            logger.warning("SAP ADT smoke test blocked by security guard: %s", e)
+            return {"connected": False, "status_code": None, "error_type": "SECURITY_GUARD", "detail": str(e)}
+
+        headers = self._get_auth_headers()
+        headers["Accept"] = (
+            "application/xml, text/xml, application/vnd.sap.adt.repository.informationsystem.search.v1+xml, */*"
+        )
+
+        try:
+            resp = await self._send_request("GET", path, params=params, headers=headers)
+            self._log_request("GET", path, resp.status_code)
+            if resp.status_code in (200, 304):
+                return {"connected": True, "status_code": resp.status_code, "error_type": None, "detail": "OK"}
+            if resp.status_code == 401:
+                return {
+                    "connected": False,
+                    "status_code": 401,
+                    "error_type": "AUTH",
+                    "detail": "HTTP 401 Unauthorized — verify SAP_USERNAME / SAP_PASSWORD (or SAP_API_TOKEN) and ensure account is not locked.",
+                }
+            if resp.status_code == 403:
+                return {
+                    "connected": False,
+                    "status_code": 403,
+                    "error_type": "PERMISSION",
+                    "detail": "HTTP 403 Forbidden — verify S_ADT_RES / ICF /sap/bc/adt authorization for this user.",
+                }
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location", "")
+                return {
+                    "connected": False,
+                    "status_code": resp.status_code,
+                    "error_type": "REDIRECT",
+                    "detail": f"HTTP {resp.status_code} redirect (possible SSO/login redirect or wrong SAP_BASE_URL/sap-client). Target: {self._sanitize_url_for_logging(loc)}",
+                }
+            if resp.status_code < 500:
+                return {"connected": True, "status_code": resp.status_code, "error_type": None, "detail": f"HTTP {resp.status_code}"}
+            return {
+                "connected": False,
+                "status_code": resp.status_code,
+                "error_type": "SERVER_ERROR",
+                "detail": f"SAP ADT returned HTTP {resp.status_code}: {(resp.text or '')[:200]}",
+            }
+        except Exception as e:
+            msg = str(e) or type(e).__name__
+            err_type = type(e).__name__
+            hint = ""
+            if "certificate" in msg.lower() or "ssl" in msg.lower():
+                err_type = "SSL"
+                hint = " (Configure SAP_CA_BUNDLE_PATH or check SAP_VERIFY_SSL for your DEV host.)"
+            elif "timed out" in msg.lower() or "timeout" in err_type.lower():
+                err_type = "TIMEOUT"
+                hint = " (Check VPN/network connectivity and SAP_REQUEST_TIMEOUT_SECONDS.)"
+            elif "connect" in msg.lower() or "getaddrinfo" in msg.lower() or "refused" in msg.lower():
+                err_type = "NETWORK"
+                hint = " (Verify VPN, SAP_BASE_URL hostname, and HTTPS port.)"
+            logger.warning("SAP ADT smoke test failed: %s: %s", err_type, msg)
+            return {
+                "connected": False,
+                "status_code": None,
+                "error_type": err_type,
+                "detail": f"{err_type}: {msg}{hint}",
+            }
+
     async def check_connectivity(self) -> bool:
         """Phase 1: Real SAP ADT Read-Only Smoke Test.
 
@@ -721,7 +821,8 @@ class SAPADTClient:
                 return False
             return resp.status_code < 500
         except Exception as e:
-            logger.warning("SAP ADT smoke test failed: %s", e)
+            detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            logger.warning("SAP ADT smoke test failed: %s", detail)
             return False
 
     @staticmethod

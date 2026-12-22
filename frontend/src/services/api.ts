@@ -7,6 +7,21 @@ import {
   IncrementalSyncResult,
   ExtractionStatusResult,
   ViewsWrapperMappingResponse,
+  ExcelImportResponse,
+  RequirementAnalysisResult,
+  AnalyticalPlanRequest,
+  AnalyticalPlanResponse,
+  AnalyticalPlanApprovalRequest,
+  AnalyticalPlanApprovalResponse,
+  AnalyticalGenerateRequest,
+  AnalyticalGenerationResultResponse,
+  AnalyticalArtifactsResponse,
+  AnalyticalArtifactLayer,
+  AnalyticalPlanRecalculateRequest,
+  AnalyticalPlanRecalculateResponse,
+  CDSMetadataResolutionResponse,
+  CDSViewMetadata,
+  RequirementCoverageReport,
 } from '../types';
 
 const API_BASE = '/api/v1';
@@ -80,6 +95,44 @@ export async function createCdsInSap(
     }
     const errMsg = typeof err?.detail === 'string' ? err.detail : 'Failed to execute SAP DEV creation';
     throw new Error(errMsg);
+  }
+  return res.json();
+}
+
+export async function importRequirementsFile(
+  file: File,
+  options?: {
+    sheetName?: string;
+    businessDomains?: string[];
+    useLlmEnrichment?: boolean;
+  }
+): Promise<ExcelImportResponse> {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (options?.sheetName && options.sheetName.trim()) {
+    formData.append('sheet_name', options.sheetName.trim());
+  }
+  if (options?.businessDomains && options.businessDomains.length > 0) {
+    formData.append('business_domains', options.businessDomains.join(','));
+  }
+  if (options?.useLlmEnrichment) {
+    formData.append('use_llm_enrichment', 'true');
+  }
+
+  // Do NOT set Content-Type manually: the browser adds the multipart boundary.
+  const res = await fetch(`${API_BASE}/requirements/import-excel`, {
+    method: 'POST',
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const detail =
+      typeof err?.detail === 'string'
+        ? err.detail
+        : Array.isArray(err?.detail)
+          ? err.detail.map((item: any) => item?.msg || String(item)).join('; ')
+          : `Failed to import requirements file (${res.status})`;
+    throw new Error(detail);
   }
   return res.json();
 }
@@ -176,13 +229,15 @@ export async function generateFieldVariants(
   calculation_approach: string;
   variants: string[];
 }> {
+  const resolvedDomain = (businessDomain || 'Sales & Distribution').trim();
   const res = await fetch(`${API_BASE}/requirements/generate-field-variants`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       field_name: fieldName,
       requirement: requirement || '',
-      business_domain: businessDomain || 'Sales & Distribution',
+      domain: resolvedDomain,
+      business_domains: [resolvedDomain],
     }),
   });
   if (!res.ok) {
@@ -571,6 +626,403 @@ export async function fetchViewsWrapperMapping(
     views_with_wrappers: views_mapping.filter((view: any) => view.wrapper_cds_view !== 'Not Created').length,
     views_without_wrappers: views_mapping.filter((view: any) => view.wrapper_cds_view === 'Not Created').length,
   };
+}
+
+// ============================================================================
+// Analytical CDS Generation API (Slice 3D / Slice 3F)
+// ============================================================================
+
+const ANALYTICAL_BASE = `${API_BASE}/analytical-cds`;
+
+export class AnalyticalApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly detail: unknown;
+  public readonly generationResult: AnalyticalGenerationResultResponse | null;
+
+  constructor(
+    message: string,
+    status: number,
+    code: string = 'ANALYTICAL_API_ERROR',
+    detail: unknown = null,
+    generationResult: AnalyticalGenerationResultResponse | null = null
+  ) {
+    super(message);
+    this.name = 'AnalyticalApiError';
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+    this.generationResult = generationResult;
+  }
+}
+
+function isGenerationResultPayload(obj: unknown): obj is AnalyticalGenerationResultResponse {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    'generation_status' in obj &&
+    'validation_status' in obj &&
+    'result_id' in obj
+  );
+}
+
+async function parseAnalyticalError(res: Response, fallbackMsg: string): Promise<AnalyticalApiError> {
+  const body = await res.json().catch(() => ({}));
+  const detail = body?.detail ?? body?.error ?? null;
+
+  if (isGenerationResultPayload(detail)) {
+    const primaryErr =
+      detail.errors?.[0] ||
+      detail.validation_errors?.[0] ||
+      `${fallbackMsg} (status: ${detail.generation_status})`;
+    return new AnalyticalApiError(
+      primaryErr,
+      res.status,
+      detail.generation_status,
+      detail,
+      detail
+    );
+  }
+
+  if (detail && typeof detail === 'object') {
+    const d = detail as Record<string, unknown>;
+    const msg =
+      (typeof d.message === 'string' && d.message) ||
+      (Array.isArray(d.blocking_reasons) && d.blocking_reasons.length > 0
+        ? d.blocking_reasons.map(String).join('; ')
+        : '') ||
+      fallbackMsg;
+    const code = typeof d.code === 'string' ? d.code : `HTTP_${res.status}`;
+    return new AnalyticalApiError(msg, res.status, code, detail, null);
+  }
+
+  const msg = typeof detail === 'string' && detail.trim() ? detail : fallbackMsg;
+  return new AnalyticalApiError(msg, res.status, `HTTP_${res.status}`, detail, null);
+}
+
+export async function analyzeRequirement(payload: {
+  requirement: string;
+  business_domains?: string[];
+  source_type?: 'PLAIN_TEXT' | 'XLSX' | 'CSV';
+  use_llm_enrichment?: boolean;
+}): Promise<RequirementAnalysisResult> {
+  const res = await fetch(`${API_BASE}/requirements/analyze`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      requirement: payload.requirement,
+      business_domains: payload.business_domains || [],
+      source_type: payload.source_type || 'PLAIN_TEXT',
+      use_llm_enrichment: Boolean(payload.use_llm_enrichment),
+    }),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to analyze requirement (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function createAnalyticalPlan(
+  payload: AnalyticalPlanRequest
+): Promise<AnalyticalPlanResponse> {
+  const res = await fetch(`${ANALYTICAL_BASE}/plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to create analytical plan (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function getAnalyticalPlan(planId: string): Promise<AnalyticalPlanResponse> {
+  const res = await fetch(`${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}`);
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to retrieve analytical plan '${planId}' (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function approveAnalyticalPlan(
+  planId: string,
+  payload: AnalyticalPlanApprovalRequest
+): Promise<AnalyticalPlanApprovalResponse> {
+  const res = await fetch(`${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to submit approval decision (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function generateAnalyticalCDS(
+  planId: string,
+  payload?: AnalyticalGenerateRequest
+): Promise<AnalyticalGenerationResultResponse> {
+  const res = await fetch(`${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to generate analytical CDS (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function getAnalyticalGenerationResult(
+  planId: string
+): Promise<AnalyticalGenerationResultResponse> {
+  const res = await fetch(`${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/result`);
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to retrieve generation result (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchResolvedViewMetadata(
+  viewName: string
+): Promise<CDSMetadataResolutionResponse> {
+  const res = await fetch(
+    `${API_BASE}/discovery/view-metadata/${encodeURIComponent(viewName)}`
+  );
+  if (!res.ok) {
+    throw await parseAnalyticalError(
+      res,
+      `Failed to resolve metadata for CDS view '${viewName}' (${res.status})`
+    );
+  }
+  return res.json();
+}
+
+export async function getAnalyticalRequirementCoverage(
+  planId: string
+): Promise<RequirementCoverageReport> {
+  const res = await fetch(
+    `${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/coverage`
+  );
+  if (!res.ok) {
+    throw await parseAnalyticalError(
+      res,
+      `Failed to load requirement coverage for plan '${planId}' (${res.status})`
+    );
+  }
+  return res.json();
+}
+
+export async function recalculateAnalyticalModel(
+  planId: string,
+  selectedViews: string[],
+  options?: {
+    rejectedViews?: string[];
+    additionalDiscoveredViews?: CDSViewMetadata[];
+    desiredCubeName?: string;
+    desiredQueryName?: string;
+  }
+): Promise<AnalyticalPlanRecalculateResponse> {
+  const payload: AnalyticalPlanRecalculateRequest = {
+    selected_additional_views: selectedViews,
+    ...(options?.rejectedViews && options.rejectedViews.length > 0
+      ? { rejected_views: options.rejectedViews }
+      : {}),
+    ...(options?.additionalDiscoveredViews && options.additionalDiscoveredViews.length > 0
+      ? { additional_discovered_views: options.additionalDiscoveredViews }
+      : {}),
+    ...(options?.desiredCubeName ? { desired_cube_name: options.desiredCubeName } : {}),
+    ...(options?.desiredQueryName ? { desired_query_name: options.desiredQueryName } : {}),
+  };
+  const res = await fetch(
+    `${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/recalculate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    throw await parseAnalyticalError(
+      res,
+      `Failed to recalculate analytical model for plan '${planId}' (${res.status})`
+    );
+  }
+  return res.json();
+}
+
+export async function getAnalyticalArtifacts(
+  planId: string,
+  layer: AnalyticalArtifactLayer = 'ALL'
+): Promise<AnalyticalArtifactsResponse> {
+  const res = await fetch(
+    `${ANALYTICAL_BASE}/plans/${encodeURIComponent(planId)}/artifacts?layer=${encodeURIComponent(layer)}`
+  );
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to retrieve generated artifacts (${res.status})`);
+  }
+  return res.json();
+}
+
+// ============================================================================
+// Streamlined LLM-Driven Analytical CDS Flow (Plan -> Code -> Validate -> ADT)
+// ============================================================================
+
+export async function createLLMAnalyticalPlan(payload: {
+  requirement_text: string;
+  discovered_views: CDSViewMetadata[];
+  sap_release?: '2023' | '2025';
+  cube_name?: string;
+  query_name?: string;
+  user_feedback?: string;
+  previous_plan?: Record<string, any>;
+  requirement_analysis?: Record<string, any> | null;
+  fields_by_view_hints?: Record<string, any>;
+  join_hints?: string;
+}): Promise<Record<string, any>> {
+  const res = await fetch(`${ANALYTICAL_BASE}/llm-plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to generate AI analytical plan (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function generateLLMAnalyticalCode(payload: {
+  approved_plan: Record<string, any>;
+  discovered_views: CDSViewMetadata[];
+  sap_release?: '2023' | '2025';
+  user_feedback?: string;
+  validation_errors?: string[];
+  current_cube_ddl?: string;
+  current_query_ddl?: string;
+}): Promise<{
+  model_used: string;
+  cube_cds_name: string;
+  cube_ddl_source: string;
+  query_cds_name: string;
+  query_ddl_source: string;
+  explanation: string;
+  syntax_validation: {
+    valid: boolean;
+    sap_release: string;
+    errors: string[];
+    warnings: string[];
+    cube_errors: string[];
+    cube_warnings: string[];
+    query_errors: string[];
+    query_warnings: string[];
+  };
+}> {
+  const res = await fetch(`${ANALYTICAL_BASE}/llm-generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to generate ABAP CDS code (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function validateLLMAnalyticalCode(payload: {
+  cube_name: string;
+  cube_ddl: string;
+  query_name: string;
+  query_ddl: string;
+  discovered_views: CDSViewMetadata[];
+  sap_release?: '2023' | '2025';
+}): Promise<{
+  valid: boolean;
+  sap_release: string;
+  errors: string[];
+  warnings: string[];
+  cube_errors: string[];
+  cube_warnings: string[];
+  query_errors: string[];
+  query_warnings: string[];
+}> {
+  const res = await fetch(`${ANALYTICAL_BASE}/llm-validate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to validate ABAP CDS code (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchAnalyticalADTStatus(): Promise<{
+  write_enabled: boolean;
+  reason: string | null;
+  sap_system_id: string;
+  sap_client: string;
+  default_package: string;
+  eligible_transports: Array<{
+    number: string;
+    description?: string;
+    owner?: string;
+    status?: string;
+  }>;
+}> {
+  const res = await fetch(`${ANALYTICAL_BASE}/adt-status`);
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to check SAP ADT status (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function pushAnalyticalToADT(payload: {
+  cube_name: string;
+  cube_ddl: string;
+  query_name: string;
+  query_ddl: string;
+  package: string;
+  transport_request: string;
+  cube_description?: string;
+  query_description?: string;
+  activate?: boolean;
+  confirmed: boolean;
+}): Promise<{
+  success: boolean;
+  package: string;
+  transport_request: string;
+  cube: {
+    name: string;
+    success: boolean;
+    shell_created: boolean;
+    source_uploaded: boolean;
+    source_verified: boolean;
+    activation_status: string;
+    object_url: string;
+    errors: string[];
+  };
+  query: {
+    name: string;
+    success: boolean;
+    shell_created: boolean;
+    source_uploaded: boolean;
+    source_verified: boolean;
+    activation_status: string;
+    object_url: string;
+    errors: string[];
+  } | null;
+  message: string;
+}> {
+  const res = await fetch(`${ANALYTICAL_BASE}/push-adt`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseAnalyticalError(res, `Failed to push CDS objects to SAP ADT (${res.status})`);
+  }
+  return res.json();
 }
 
 

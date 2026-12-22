@@ -1,11 +1,16 @@
 """SAP Discovery API Routes."""
 
 from typing import List, Optional, Union, Dict, Any
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query
 from src.models.domain import CDSCandidate, CDSLayer
 from src.logging_config import logger
 from src.sap.connector import get_sap_connector
 from src.sap.models import SAPSystemInfo, CDSMetadata
+from src.services.cds_metadata_resolver import (
+    CDSMetadataResolutionError,
+    CDSMetadataResolutionResponse,
+    resolve_view_metadata,
+)
 
 router = APIRouter(prefix="/discovery", tags=["SAP Discovery"])
 
@@ -47,6 +52,26 @@ async def get_cds_view_metadata(view_name: str):
     return await connector.get_cds_metadata(view_name)
 
 
+@router.get(
+    "/view-metadata/{view_name}",
+    response_model=CDSMetadataResolutionResponse,
+    summary="Resolves structured CDSViewMetadata via local DDL, indexed catalog, or read-only SAP ADT",
+)
+async def resolve_cds_view_metadata_endpoint(view_name: str):
+    """4-tier read-only resolution returning actual CDSViewMetadata + honest provenance."""
+    try:
+        return await resolve_view_metadata(view_name)
+    except CDSMetadataResolutionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "code": exc.code,
+                "message": exc.message,
+                **({"details": exc.details} if exc.details else {}),
+            },
+        )
+
+
 from pydantic import BaseModel
 from src.services.discovery_service import CDSDiscoveryService
 from src.services.extraction_wrapper_policy import can_create_extraction_wrapper
@@ -56,13 +81,15 @@ discovery_svc = CDSDiscoveryService()
 
 class DiscoveryRunPayload(BaseModel):
     requirement: str
-    required_fields: List[dict]
+    required_fields: List[dict] = []
     search_mode: str = "fast"
     use_cache: bool = True
     selected_domains: Optional[List[str]] = None
     extraction_enabled_only: Optional[bool] = None
     require_delta_support: Optional[bool] = None
     standard_only: bool = True
+    offset: int = 0
+    limit: Optional[int] = None
 
 
 @router.get("/metadata-status", summary="Gets real metadata index status and connection stats")
@@ -127,7 +154,7 @@ async def get_live_cds_source(
 
 @router.post("/run", summary="Run complete un-truncated discovery with single and multi-CDS validation")
 async def run_discovery_pipeline(payload: DiscoveryRunPayload):
-    return await discovery_svc.run_discovery(
+    result = await discovery_svc.run_discovery(
         requirement_text=payload.requirement,
         required_fields=payload.required_fields,
         search_mode=payload.search_mode,
@@ -137,6 +164,35 @@ async def run_discovery_pipeline(payload: DiscoveryRunPayload):
         require_delta_support=payload.require_delta_support,
         standard_only=payload.standard_only,
     )
+    if isinstance(result, dict) and isinstance(result.get("candidates"), list):
+        all_candidates = result["candidates"]
+        total_candidates = len(all_candidates)
+        safe_offset = max(0, payload.offset or 0)
+        if payload.limit is not None and payload.limit >= 0:
+            sliced = all_candidates[safe_offset : safe_offset + payload.limit]
+            result = {
+                **result,
+                "candidates": sliced,
+                "pagination": {
+                    "total_candidates": total_candidates,
+                    "offset": safe_offset,
+                    "limit": payload.limit,
+                    "returned_count": len(sliced),
+                },
+            }
+        elif safe_offset > 0:
+            sliced = all_candidates[safe_offset:]
+            result = {
+                **result,
+                "candidates": sliced,
+                "pagination": {
+                    "total_candidates": total_candidates,
+                    "offset": safe_offset,
+                    "limit": None,
+                    "returned_count": len(sliced),
+                },
+            }
+    return result
 
 
 @router.get("/extraction-status/{view_name}", summary="Checks authoritative data extraction enabled status for a CDS view")

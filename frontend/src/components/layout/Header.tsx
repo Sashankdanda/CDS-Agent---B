@@ -1,12 +1,24 @@
 import React from 'react';
+import { Info, Layers } from 'lucide-react';
 import { HealthStatus } from '../../types';
 
 interface HeaderProps {
   health: HealthStatus | null;
   loading: boolean;
+  isAboutPage: boolean;
+  isAnalyticalPage: boolean;
+  onAboutClick: () => void;
+  onAnalyticalClick: () => void;
 }
 
-export const Header: React.FC<HeaderProps> = ({ health, loading }) => {
+export const Header: React.FC<HeaderProps> = ({
+  health,
+  loading,
+  isAboutPage,
+  isAnalyticalPage,
+  onAboutClick,
+  onAnalyticalClick,
+}) => {
   const isAdtConnected = health?.sap_connector?.is_connected ?? false;
   const isBackendOnline = health?.status === 'healthy';
   const systemId = health?.sap_connector?.system_id || 'DEV';
@@ -31,6 +43,26 @@ export const Header: React.FC<HeaderProps> = ({ health, loading }) => {
 
       {/* Target System & Status Badges */}
       <div className="flex items-center space-x-3 text-xs">
+        <button
+          type="button"
+          onClick={onAnalyticalClick}
+          aria-current={isAnalyticalPage ? 'page' : undefined}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-semibold transition ${
+            isAnalyticalPage
+              ? 'border-[#0A6ED1] bg-blue-50 text-[#0A6ED1]'
+              : 'border-[#D9E4F0] bg-white text-[#0F2747] hover:bg-[#F4F8FC]'
+          }`}
+        >
+          <Layers className="h-3.5 w-3.5" /> Analytical CDS
+        </button>
+        <button
+          type="button"
+          onClick={onAboutClick}
+          aria-current={isAboutPage ? 'page' : undefined}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-semibold transition ${isAboutPage ? 'border-[#0A6ED1] bg-blue-50 text-[#0A6ED1]' : 'border-[#D9E4F0] bg-white text-[#0F2747] hover:bg-[#F4F8FC]'}`}
+        >
+          <Info className="h-3.5 w-3.5" /> About Project
+        </button>
         {/* Environment badge */}
         <div className="px-3 py-1.5 rounded-lg bg-[#F4F8FC] border border-[#D9E4F0] text-[#172B4D] font-medium flex items-center gap-1.5">
           <span className="text-[#5F7187]">Environment:</span>

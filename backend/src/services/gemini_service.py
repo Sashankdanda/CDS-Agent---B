@@ -4,7 +4,9 @@ The LLM is never the source of truth. It may propose mappings only from the
 candidate metadata supplied to it; callers must validate every returned name
 against SAP metadata before using it.
 """
+import asyncio
 import json
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -347,13 +349,190 @@ class GeminiService:
 
     def __init__(self) -> None:
         settings = get_settings()
-        self.api_key = settings.GEMINI_API_KEY.get_secret_value() if settings.GEMINI_API_KEY else ""
-        self.model = settings.GEMINI_MODEL
+        raw_key = settings.GEMINI_API_KEY.get_secret_value() if settings.GEMINI_API_KEY else ""
+        self.api_key = raw_key.strip().strip('"').strip("'")
+        self.model = (settings.GEMINI_MODEL or "gemini-3.6-flash").strip()
+        raw_fallbacks = getattr(settings, "GEMINI_FALLBACK_MODELS", None) or [
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3.5-pro",
+            "gemini-3.0-flash",
+            "gemini-2.5-flash",
+        ]
+        if isinstance(raw_fallbacks, str):
+            fallbacks = [m.strip() for m in raw_fallbacks.split(",") if m.strip()]
+        else:
+            fallbacks = [str(m).strip() for m in raw_fallbacks if str(m).strip()]
+
+        # Deduplicated ordered model chain: configured primary model always first.
+        self.model_chain: List[str] = list(dict.fromkeys([self.model] + fallbacks))
         self.timeout = settings.GEMINI_TIMEOUT_SECONDS
+        logger.info(
+            "[Gemini] Initialized (key_configured=%s, key_len=%d, models=%s, timeout=%ss)",
+            bool(self.api_key),
+            len(self.api_key),
+            self.model_chain,
+            self.timeout,
+        )
 
     @property
     def enabled(self) -> bool:
         return bool(self.api_key)
+
+    def _sanitize_error(self, message: str) -> str:
+        """Never leak the API key into terminal logs or API error payloads."""
+        clean = str(message or "")
+        if self.api_key:
+            clean = clean.replace(self.api_key, "***REDACTED***")
+        clean = _re.sub(r"key=[^&\s'\"]+", "key=***REDACTED***", clean)
+        return clean[:400]
+
+    @staticmethod
+    def _parse_json_response(raw_text: str) -> Any:
+        """Strip optional markdown code fences before parsing JSON."""
+        clean_text = _re.sub(r"^```(?:json|abap|cds)?\s*", "", (raw_text or "").strip(), flags=_re.IGNORECASE)
+        clean_text = _re.sub(r"\s*```$", "", clean_text.strip())
+        return json.loads(clean_text)
+
+    async def _call_gemini_json(
+        self,
+        *,
+        operation: str,
+        prompt: str,
+        temperature: float = 0.1,
+        timeout_seconds: Optional[float] = None,
+    ) -> tuple[Any, str]:
+        """Call Gemini across ``self.model_chain`` with automatic fallback and terminal logs."""
+        if not self.enabled:
+            logger.warning("[Gemini] [%s] Skipped: GEMINI_API_KEY is empty or missing from environment/.env", operation)
+            raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+        eff_timeout = float(timeout_seconds if timeout_seconds is not None else max(self.timeout, 30))
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": temperature, "responseMimeType": "application/json"},
+        }
+        attempt_errors: List[str] = []
+        total = len(self.model_chain)
+
+        logger.info(
+            "[Gemini] [%s] Starting multi-model request (chain=%s, timeout=%.0fs)",
+            operation,
+            self.model_chain,
+            eff_timeout,
+        )
+
+        async with httpx.AsyncClient(timeout=eff_timeout) as client:
+            transient_503_models: List[str] = []
+            auth_failed = False
+
+            for idx, model_name in enumerate(self.model_chain, start=1):
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                t0 = time.monotonic()
+                logger.info("[Gemini] [%s] Attempt %d/%d using model '%s'...", operation, idx, total, model_name)
+                try:
+                    response = await client.post(url, params={"key": self.api_key}, json=payload)
+                    elapsed = time.monotonic() - t0
+                    if response.status_code >= 400:
+                        body_snippet = ""
+                        try:
+                            err_json = response.json()
+                            body_snippet = str((err_json.get("error") or {}).get("message") or err_json)
+                        except Exception:
+                            body_snippet = response.text or ""
+                        safe_snippet = self._sanitize_error(body_snippet)
+                        err_desc = f"{model_name} HTTP {response.status_code}: {safe_snippet}"
+                        attempt_errors.append(err_desc)
+                        logger.warning(
+                            "[Gemini] [%s] Model '%s' FAILED in %.2fs (HTTP %d): %s",
+                            operation,
+                            model_name,
+                            elapsed,
+                            response.status_code,
+                            safe_snippet,
+                        )
+                        if response.status_code in (429, 503):
+                            transient_503_models.append(model_name)
+                        # Stop immediately if the API key itself is invalid (retrying other models won't help).
+                        if response.status_code in (401, 403) or "API_KEY_INVALID" in safe_snippet.upper():
+                            logger.error(
+                                "[Gemini] [%s] Aborting fallback chain due to authentication/key error on '%s'.",
+                                operation,
+                                model_name,
+                            )
+                            auth_failed = True
+                            break
+                        continue
+
+                    data = response.json()
+                    text = data["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = self._parse_json_response(text)
+                    logger.info(
+                        "[Gemini] [%s] SUCCESS using model '%s' (HTTP %d, %.2fs, %d chars)",
+                        operation,
+                        model_name,
+                        response.status_code,
+                        elapsed,
+                        len(text),
+                    )
+                    return parsed, model_name
+                except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, TypeError, ValueError) as exc:
+                    elapsed = time.monotonic() - t0
+                    safe_err = self._sanitize_error(f"{type(exc).__name__}: {exc}")
+                    attempt_errors.append(f"{model_name} {safe_err}")
+                    logger.warning(
+                        "[Gemini] [%s] Model '%s' FAILED in %.2fs (%s). Trying next model...",
+                        operation,
+                        model_name,
+                        elapsed,
+                        safe_err,
+                    )
+
+            # Retry transient 429/503 models once after a short backoff before falling back.
+            if not auth_failed and transient_503_models:
+                retry_model = transient_503_models[0]
+                logger.info(
+                    "[Gemini] [%s] Transient 429/503 encountered; waiting 2.0s and retrying '%s' once...",
+                    operation,
+                    retry_model,
+                )
+                await asyncio.sleep(2.0)
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{retry_model}:generateContent"
+                t0 = time.monotonic()
+                try:
+                    response = await client.post(url, params={"key": self.api_key}, json=payload)
+                    elapsed = time.monotonic() - t0
+                    if response.status_code < 400:
+                        data = response.json()
+                        text = data["candidates"][0]["content"]["parts"][0]["text"]
+                        parsed = self._parse_json_response(text)
+                        logger.info(
+                            "[Gemini] [%s] RETRY SUCCESS using model '%s' (HTTP %d, %.2fs, %d chars)",
+                            operation,
+                            retry_model,
+                            response.status_code,
+                            elapsed,
+                            len(text),
+                        )
+                        return parsed, retry_model
+                    logger.warning(
+                        "[Gemini] [%s] Retry of '%s' FAILED in %.2fs (HTTP %d)",
+                        operation,
+                        retry_model,
+                        elapsed,
+                        response.status_code,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "[Gemini] [%s] Retry of '%s' FAILED (%s)",
+                        operation,
+                        retry_model,
+                        self._sanitize_error(f"{type(exc).__name__}: {exc}"),
+                    )
+
+        summary = " | ".join(attempt_errors) if attempt_errors else "No models configured."
+        logger.error("[Gemini] [%s] ALL %d model(s) failed: %s", operation, total, summary)
+        raise RuntimeError(f"All Gemini models failed ({summary})")
 
     async def map_requirement(self, business_requirement: str, required_fields: List[str], candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
         if not self.enabled or not candidates:
@@ -389,21 +568,16 @@ Schema:
   "reason": "short explanation"
 }}
 """
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-        }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, params={"key": self.api_key}, json=payload)
-                response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            return {"enabled": True, "result": parsed}
-        except (httpx.HTTPError, KeyError, IndexError, json.JSONDecodeError, TypeError) as exc:
-            return {"enabled": True, "error": f"Gemini mapping failed: {exc}"}
+            parsed, model_used = await self._call_gemini_json(
+                operation="map_requirement",
+                prompt=prompt,
+                temperature=0,
+                timeout_seconds=max(float(self.timeout), 30.0),
+            )
+            return {"enabled": True, "model_used": model_used, "result": parsed}
+        except Exception as exc:
+            return {"enabled": True, "error": f"Gemini mapping failed: {self._sanitize_error(str(exc))}"}
 
     async def extract_fields_and_variants(
         self,
@@ -416,57 +590,69 @@ Schema:
 
         domain_context = ", ".join(business_domains) if business_domains else "General / S4HANA"
 
-        prompt = f"""You are an SAP S/4HANA CDS expert. Analyze the following business requirement:
+        prompt = f"""You are a senior SAP S/4HANA Analytics & SAP Analytics Cloud (SAC) Consultant designing an analytical Cube view and Consumption Query on top of standard SAP S/4HANA CDS views.
+
+Analyze the following business requirement:
 "{business_requirement}"
 
 Selected Business Domain(s): {domain_context}
 
-Tasks:
-1. Understand the core business domain, objective, and analytical needs.
-2. Extract the individual required business fields and concepts.
-3. For EACH concept, classify its nature into one of:
-   - "DIRECT": Standard literal entity attribute (e.g. Sales Order, Sold-to Party, Material, Currency, Company Code).
-   - "DERIVED": Attribute derived from relationships or underlying values.
-   - "CALCULATED": Business measure requiring computation (e.g. Overdue Amount, Days Sales Outstanding, Margin).
-   - "AGGREGATED": Aggregated measure (e.g. Total Sales Amount, Net Invoiced Quantity).
-   - "FILTER/CONDITION": Time horizon, status filter, or business condition (e.g. Current Fiscal Year, Open Items).
-4. If a field is "DERIVED", "CALCULATED", "AGGREGATED", or "FILTER/CONDITION", identify the underlying SAP concepts (e.g. for Overdue Amount: ["Open Amount", "Due Date", "Key Date", "Posting Date"]; for Current Fiscal Year: ["Posting Date", "Fiscal Year"]).
-5. For each field, generate 4 to 8 SAP search variants (technical names, DDIC element synonyms, VDM field variations, e.g. "Sold-to Party" -> ["SoldToParty", "Customer", "Customer ID", "Customer Number", "CustomerID", "Sold-to Customer", "KUNNR"]).
-6. Suggest a standard Clean Core CDS artifact name (e.g., "ZC_SalesOrderAnalysis" or "ZI_SalesOrderReporting") starting with ZC_ or ZI_.
+Think like an experienced SAP functional & analytics consultant: do NOT just echo words from the prompt. Identify ALL business-context fields required to build a complete, SAC-ready analytical Cube and Consumption query that fulfills the requested KPIs and dashboard.
+
+Include every relevant category:
+1. Base additive MEASURES (e.g., NetAmount / Revenue, CostAmount, BillingQuantity, OrderQuantity, OpenAmount) needed to support direct or calculated KPIs.
+2. CALCULATED KPIs (e.g., GrossMargin, GrossMarginPct, AverageOrderValue, YoYGrowth, POCompliancePct) with conceptual formula and operand concepts. Never invent unverified physical table.field bindings as verified.
+3. Business DIMENSIONS that provide SAC slice-and-dice context for the domain (e.g., CompanyCode, SalesOrganization, DistributionChannel, Division, Customer, CustomerGroup, Region, Product, ProductGroup, Plant, Supplier, PurchasingOrganization, PurchasingGroup, CostCenter, ProfitCenter, GLAccount).
+4. TIME DIMENSIONS required for trends, aging, and period comparisons (e.g., PostingDate, BillingDocumentDate, CreationDate, FiscalYear, FiscalPeriod, FiscalYearPeriod, CalendarYear, CalendarMonth).
+5. CURRENCY and UNIT OF MEASURE reference fields required for safe Cube aggregation (e.g., TransactionCurrency, CompanyCodeCurrency, SalesUnit, BaseUnit, OrderUnit).
+6. Primary KEY / document grain fields needed to protect Cube grain and support #COUNT_DISTINCT KPIs (e.g., SalesOrder, SalesOrderItem, BillingDocument, BillingDocumentItem, PurchaseOrder, PurchaseOrderItem, AccountingDocument, AccountingDocumentItem).
+7. FILTER/CONDITION analytical requirements (e.g., active customers only, open vs cleared status, ranking, drill-down, current vs prior period comparison).
+
+For EACH field provide:
+- "name": concise PascalCase SAP VDM-style business name.
+- "field_type": one of "DIRECT", "DERIVED", "CALCULATED", "AGGREGATED", "FILTER/CONDITION".
+- "business_role": one of "MEASURE", "CALCULATED_MEASURE", "DIMENSION", "TIME_DIMENSION", "CURRENCY", "UNIT", "KEY", "FILTER".
+- "target_layer": one of "CUBE", "CONSUMPTION", or "BOTH".
+- "variants": 4 to 8 SAP search synonyms (camelCase VDM element names, DDIC technical abbreviations like VBELN, KUNNR, MATNR, NETWR, WAVWR, FKIMG, BUKRS, VKORG, VTWEG, BUDAT, FKDAT, GJAHR, POPER, WAERK, VRKME, LIFNR, EKORG, EBELN, and business synonyms) to maximize CDS Discovery recall.
+- "underlying_concepts": operand/supporting concepts needed for calculated, derived, aggregated, or filter fields.
+- "calculation_approach": conceptual formula or filter rule (never claim a field is verified in the target SAP system).
+- "consultant_rationale": one concise sentence explaining why this field is required for the Cube, Consumption query, or SAC dashboard.
+
+Also suggest a Clean Core analytical artifact name starting with ZC_ or ZI_.
 
 Return JSON strictly conforming to this schema:
 {{
   "domain": "{domain_context}",
   "fields": [
     {{
-      "name": "Field Name",
+      "name": "FieldName",
       "field_type": "DIRECT",
-      "variants": ["Variant 1", "Variant 2", "Variant 3"],
-      "underlying_concepts": ["Concept 1"],
-      "calculation_approach": "Conceptual formula or filter approach"
+      "business_role": "DIMENSION",
+      "target_layer": "BOTH",
+      "variants": ["Variant1", "Variant2", "Variant3", "Variant4"],
+      "underlying_concepts": ["Concept1"],
+      "calculation_approach": "Conceptual formula or filter approach",
+      "consultant_rationale": "Why this field is needed for Cube/Consumption/SAC"
     }}
   ],
   "suggested_artifact_name": "ZC_...",
-  "summary": "Short explanation of requirement understanding"
+  "summary": "Short consultant summary of the analytical model scope, grain, and KPIs"
 }}
 """
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                response = await client.post(url, params={"key": self.api_key}, json=payload)
-                response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            return {"enabled": True, "result": parsed}
+            parsed, model_used = await self._call_gemini_json(
+                operation="extract_fields_and_variants",
+                prompt=prompt,
+                temperature=0.1,
+                timeout_seconds=max(float(self.timeout), 45.0),
+            )
+            return {"enabled": True, "model_used": model_used, "result": parsed}
         except Exception as exc:
             # Graceful deterministic fallback
+            safe_exc = self._sanitize_error(str(exc))
+            logger.warning("[Gemini] [extract_fields_and_variants] Falling back to deterministic extraction: %s", safe_exc)
             fallback = self._fallback_extract_fields(business_requirement, business_domains)
-            fallback["warning"] = f"Gemini unavailable ({exc}); fallback used."
+            fallback["warning"] = f"Gemini unavailable ({safe_exc}); fallback used."
             return fallback
 
     async def generate_single_field_variants(
@@ -507,18 +693,13 @@ Return JSON strictly conforming to this schema:
   "notes": "Semantic explanation"
 }}
 """
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        }
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.post(url, params={"key": self.api_key}, json=payload)
-                response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
+            parsed, model_used = await self._call_gemini_json(
+                operation="generate_single_field_variants",
+                prompt=prompt,
+                temperature=0.1,
+                timeout_seconds=max(float(self.timeout), 30.0),
+            )
             if isinstance(parsed, list) and len(parsed) > 0:
                 parsed = parsed[0]
             if isinstance(parsed, dict):
@@ -529,11 +710,14 @@ Return JSON strictly conforming to this schema:
                     "underlying_concepts": parsed.get("underlying_concepts") or [],
                     "calculation_approach": parsed.get("calculation_approach") or "",
                     "notes": parsed.get("notes") or "",
+                    "model_used": model_used,
                 }
             return self._fallback_field_variants(field_name)
         except Exception as exc:
+            safe_exc = self._sanitize_error(str(exc))
+            logger.warning("[Gemini] [generate_single_field_variants] Falling back to deterministic variants: %s", safe_exc)
             fallback = self._fallback_field_variants(field_name)
-            fallback["warning"] = f"Gemini variant generation failed ({exc}); deterministic fallback used."
+            fallback["warning"] = f"Gemini variant generation failed ({safe_exc}); deterministic fallback used."
             return fallback
 
     def _fallback_field_variants(self, field_name: str) -> Dict[str, Any]:
@@ -1204,6 +1388,8 @@ define view entity {artifact_name}
   {primary_alias}.<TECHNICAL_FIELD> as <BUSINESS_FIELD_ALIAS>
 }}"""
 
+        target_sap_release = str(get_settings().SAP_S4HANA_RELEASE or "2023").strip()
+
         # Structured Generation Context providing complete source DDL and verified metadata
         generation_context = {
             "business_requirement": requirement,
@@ -1215,7 +1401,7 @@ define view entity {artifact_name}
             "kpi": kpi,
             "artifact_name": artifact_name,
             "standard_code_template": standard_template,
-            "target_sap_release": "2023",
+            "target_sap_release": target_sap_release,
             "extraction_annotation_required": "@Analytics.dataExtraction.enabled: true",
         }
 
@@ -1290,28 +1476,23 @@ Return JSON strictly conforming to this schema:
 """
         prompt = CDS_GENERATION_SYSTEM_PROMPT + "\n\n" + source_enforcement + "\n\n" + user_prompt
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-        }
-
         code_to_validate = ""
         parsed_result = {}
         warning_msg = None
+        model_used = None
 
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                response = await client.post(url, params={"key": self.api_key}, json=payload)
-                response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            clean_text = _re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=_re.IGNORECASE)
-            clean_text = _re.sub(r"\s*```$", "", clean_text.strip())
-            parsed_result = json.loads(clean_text)
+            parsed_result, model_used = await self._call_gemini_json(
+                operation="generate_cds_code",
+                prompt=prompt,
+                temperature=0.2,
+                timeout_seconds=max(float(self.timeout), 45.0),
+            )
             code_to_validate = parsed_result.get("code", "")
         except Exception as exc:
-            warning_msg = f"Generated via verified metadata synthesizer: {exc}"
+            safe_exc = self._sanitize_error(str(exc))
+            logger.warning("[Gemini] [generate_cds_code] Falling back to verified metadata synthesizer: %s", safe_exc)
+            warning_msg = f"Generated via verified metadata synthesizer: {safe_exc}"
             code_to_validate = self._generate_deterministic_cds_code(
                 requirement=requirement,
                 selected_views=selected_views,
@@ -1404,20 +1585,13 @@ Return JSON strictly:
   "explanation": "Summary of changes made based on reviewer feedback"
 }}
 """
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
-        }
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                response = await client.post(url, params={"key": self.api_key}, json=payload)
-                response.raise_for_status()
-            data = response.json()
-            text = data["candidates"][0]["content"]["parts"][0]["text"]
-            clean_text = _re.sub(r"^```(?:json)?\s*", "", text.strip(), flags=_re.IGNORECASE)
-            clean_text = _re.sub(r"\s*```$", "", clean_text.strip())
-            parsed = json.loads(clean_text)
+            parsed, model_used = await self._call_gemini_json(
+                operation="regenerate_code",
+                prompt=prompt,
+                temperature=0.2,
+                timeout_seconds=max(float(self.timeout), 45.0),
+            )
             new_code = parsed.get("code", current_code)
 
             # Apply robust Sanitization & Deterministic Repair

@@ -2,21 +2,46 @@
 
 from typing import Any, Dict, List, Optional
 import re
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
+from src.config import get_settings
 from src.logging_config import logger
 from src.services.cds_generation_validator import CDSGenerationValidator
 from src.services.gemini_service import GeminiService
 from src.services.discovery_service import CDSDiscoveryService
+from src.services.requirement_intelligence import (
+    ExcelImportResponse,
+    InputSourceType,
+    RequirementAnalysisResult,
+    RequirementAnalyzer,
+    RequirementInput,
+)
+from src.services.requirement_intelligence.excel_parser import (
+    MAX_UPLOAD_BYTES,
+    parse_tabular_bytes,
+    rows_to_dicts,
+    validate_source_type_and_filename,
+    validate_upload_extension,
+)
 
 router = APIRouter(prefix="/requirements", tags=["Requirements"])
 gemini_svc = GeminiService()
 discovery_svc = CDSDiscoveryService()
+requirement_analyzer = RequirementAnalyzer()
 
 
 class ExtractFieldsPayload(BaseModel):
     requirement: str
     business_domains: Optional[List[str]] = None
+
+
+class AnalyzeRequirementPayload(BaseModel):
+    requirement: str = ""
+    business_domains: Optional[List[str]] = None
+    source_type: InputSourceType = InputSourceType.PLAIN_TEXT
+    source_filename: Optional[str] = None
+    tabular_rows: List[Dict[str, Any]] = Field(default_factory=list)
+    use_llm_enrichment: bool = False
 
 
 class GenerateCodePayload(BaseModel):
@@ -56,6 +81,115 @@ async def extract_fields_endpoint(payload: ExtractFieldsPayload):
         business_domains=payload.business_domains,
     )
     return res
+
+
+@router.post(
+    "/analyze",
+    response_model=RequirementAnalysisResult,
+    summary="Analyze plain-English or tabular (.xlsx/.csv) requirement (foundation endpoint)",
+)
+async def analyze_requirement_endpoint(payload: AnalyzeRequirementPayload):
+    req_text = payload.requirement.strip()
+    if not req_text and not payload.tabular_rows:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either a non-empty requirement text or tabular_rows from an .xlsx/.csv upload.",
+        )
+    if payload.source_filename:
+        try:
+            validate_upload_extension(payload.source_filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc))
+        try:
+            validate_source_type_and_filename(payload.source_type.value, payload.source_filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    req_input = RequirementInput(
+        requirement=req_text,
+        business_domains=payload.business_domains or [],
+        source_type=payload.source_type,
+        source_filename=payload.source_filename,
+        tabular_rows=payload.tabular_rows,
+        use_llm_enrichment=payload.use_llm_enrichment,
+    )
+    return await requirement_analyzer.analyze_async(req_input)
+
+
+async def _read_upload_bounded(upload_file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    """Read an uploaded file in chunks and abort early if it exceeds ``max_bytes``."""
+    chunk_size = 64 * 1024
+    buffer = bytearray()
+    while True:
+        chunk = await upload_file.read(chunk_size)
+        if not chunk:
+            break
+        buffer.extend(chunk)
+        if len(buffer) > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds the {max_bytes // (1024 * 1024)} MB size limit.",
+            )
+    return bytes(buffer)
+
+
+@router.post(
+    "/import-excel",
+    response_model=ExcelImportResponse,
+    summary="Upload and parse an .xlsx or .csv requirements file and pass it into RequirementAnalyzer",
+)
+async def import_excel_endpoint(
+    file: UploadFile = File(...),
+    sheet_name: Optional[str] = Form(default=None),
+    business_domains: Optional[str] = Form(default=None),
+    use_llm_enrichment: bool = Form(default=False),
+):
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Uploaded file must include a filename.")
+
+    try:
+        try:
+            validate_upload_extension(filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=415, detail=str(exc))
+
+        content = await _read_upload_bounded(file, max_bytes=MAX_UPLOAD_BYTES)
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        try:
+            parse_result = parse_tabular_bytes(filename, content, sheet_name=sheet_name)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+        domains = [
+            d.strip() for d in (business_domains or "").split(",") if d and d.strip()
+        ]
+        req_input = RequirementInput(
+            requirement="",
+            business_domains=domains,
+            source_type=InputSourceType(parse_result.source_type),
+            source_filename=parse_result.filename,
+            tabular_rows=rows_to_dicts(parse_result.rows),
+            use_llm_enrichment=use_llm_enrichment,
+        )
+        analysis = await requirement_analyzer.analyze_async(req_input)
+        return ExcelImportResponse(
+            filename=parse_result.filename,
+            source_type=parse_result.source_type,
+            headers=parse_result.headers,
+            sheet_names=parse_result.sheet_names,
+            selected_sheet=parse_result.selected_sheet,
+            rows=parse_result.rows,
+            row_count=parse_result.row_count,
+            warnings=parse_result.warnings,
+            analysis=analysis,
+        )
+    finally:
+        await file.close()
 
 
 @router.post("/generate-field-variants", summary="Generate semantic search variants and classification for a single field")
@@ -705,7 +839,8 @@ class ValidateMemoryPayload(BaseModel):
 async def validate_memory_endpoint(payload: ValidateMemoryPayload):
     """Executes deterministic static validation with line numbers without modifying SAP repository."""
     return CDSGenerationValidator.investigate_and_validate_in_memory(
-        code=payload.code,
+        ddl_source=payload.code,
         verified_context=payload.verified_context,
+        target_sap_release=str(get_settings().SAP_S4HANA_RELEASE or "2023").strip(),
     )
 

@@ -32,10 +32,12 @@ import {
   Square,
   Table,
   Eye,
-  Filter
+  Filter,
+  FileSpreadsheet
 } from 'lucide-react';
 import {
   extractFields,
+  importRequirementsFile,
   runDiscovery,
   directSearch,
   fetchViewDetails,
@@ -70,12 +72,17 @@ import {
   IncrementalSyncResult,
   ExtractionStatusResult,
   ExtractionFilteringStats,
-  ViewWrapperMappingItem
+  ViewWrapperMappingItem,
+  ExcelImportResponse,
+  MetadataVerificationStatus,
+  SharedAnalyticalContext
 } from '../../types';
+import { RequirementImportPanel } from './RequirementImportPanel';
 
 interface Props {
   onPipelineExecuted?: (result: PipelineResult) => void;
   onDecisionApproved?: (decisionId: string) => void;
+  onAnalyticalContextChange?: (context: SharedAnalyticalContext) => void;
   health?: HealthStatus | null;
 }
 
@@ -143,6 +150,19 @@ interface ExtractedField {
   field_type?: string;
   underlying_concepts?: string[];
   calculation_approach?: string;
+  concept?: string;
+  semantic_type?: 'MEASURE' | 'DIMENSION' | 'REQUIREMENT' | null;
+  classification?: string;
+  suggested_sap_table?: string | null;
+  suggested_sap_field?: string | null;
+  verification_status?: MetadataVerificationStatus;
+  origin?: string;
+  evidence?: string;
+  validation_note?: string;
+  source_requirement_id?: string | null;
+  req_number?: string | null;
+  source_sheet?: string | null;
+  source_row_number?: number | null;
 }
 
 const QUICK_SAP_TABLES = [
@@ -166,7 +186,7 @@ const QUICK_MULTI_TABLE_COMBOS = [
   { label: 'EKKO + LFA1', query: 'EKKO, LFA1', desc: 'Purchasing & Vendor Master' },
 ];
 
-export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisionApproved, health }) => {
+export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisionApproved, onAnalyticalContextChange, health }) => {
   // Navigation & Stepper
   const [activeStep, setActiveStep] = useState<number>(0);
 
@@ -214,8 +234,12 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
   const [selectedDomains, setSelectedDomains] = useState<string[]>(['Sales']);
   const [isAnalyzingReq, setIsAnalyzingReq] = useState(false);
 
-  // Step 1: Search by SAP Table Lineage State
-  const [intakeMode, setIntakeMode] = useState<'NATURAL_LANGUAGE' | 'SAP_TABLE'>('NATURAL_LANGUAGE');
+  // Step 1: Search by SAP Table Lineage & Excel/CSV Import State
+  const [intakeMode, setIntakeMode] = useState<'NATURAL_LANGUAGE' | 'EXCEL_UPLOAD' | 'SAP_TABLE'>('NATURAL_LANGUAGE');
+  const [uploadedReqFile, setUploadedReqFile] = useState<File | null>(null);
+  const [excelImportResult, setExcelImportResult] = useState<ExcelImportResponse | null>(null);
+  const [isImportingExcel, setIsImportingExcel] = useState<boolean>(false);
+  const [excelImportError, setExcelImportError] = useState<string | null>(null);
   const [tableSearchQuery, setTableSearchQuery] = useState('MARA');
   const [tableLineageResult, setTableLineageResult] = useState<any | null>(null);
   const [tableLineageLoading, setTableLineageLoading] = useState(false);
@@ -348,6 +372,48 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
     loadMetadataStatus();
     loadTransports();
   }, []);
+
+  // Forward actual RequirementAnalysisResult and discovered candidates to Analytical CDS workflow
+  useEffect(() => {
+    if (!onAnalyticalContextChange) return;
+    const discoveryScores: Record<string, number> = {};
+    const discoveryEvidence: Record<string, string[]> = {};
+    for (const c of allCandidates) {
+      const name = c?.view_name || c?.cds_name;
+      if (!name) continue;
+      if (typeof c.confidence_score === 'number') {
+        discoveryScores[name] = c.confidence_score;
+      } else if (typeof c.rank_score === 'number') {
+        discoveryScores[name] = c.rank_score;
+      }
+      if (Array.isArray(c.evidence_summary) && c.evidence_summary.length > 0) {
+        discoveryEvidence[name] = c.evidence_summary;
+      }
+    }
+    const normalizedCandidates = allCandidates
+      .filter((c: any) => Boolean(c?.view_name || c?.cds_name))
+      .map((c: any) => ({
+        ...c,
+        view_name: c.view_name || c.cds_name,
+        description: c.description || c.label || '',
+        layer: (c.layer || 'BASIC').toUpperCase(),
+        release_status: c.release_status || 'UNKNOWN',
+        confidence_score: typeof c.confidence_score === 'number' ? c.confidence_score : (typeof c.rank_score === 'number' ? c.rank_score : 0),
+        source_tables: Array.isArray(c.source_tables) ? c.source_tables : [],
+        associations: Array.isArray(c.associations) ? c.associations : [],
+        available_fields: Array.isArray(c.available_fields) ? c.available_fields : [],
+        key_fields: Array.isArray(c.key_fields) ? c.key_fields : [],
+        is_extendable: Boolean(c.is_extendable),
+      }));
+    onAnalyticalContextChange({
+      requirementText,
+      selectedDomains,
+      requirementAnalysis: excelImportResult?.analysis || null,
+      candidates: normalizedCandidates,
+      discoveryScores,
+      discoveryEvidence,
+    });
+  }, [onAnalyticalContextChange, requirementText, selectedDomains, excelImportResult, allCandidates]);
 
   useEffect(() => {
     if (!wrapperModalOpen) return;
@@ -558,6 +624,67 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
     } finally {
       setIsAnalyzingReq(false);
     }
+  };
+
+  // Step 1: Excel / CSV Import & Analysis Handler
+  const handleAnalyzeExcelUpload = async (file: File, sheetName?: string) => {
+    setIsImportingExcel(true);
+    setExcelImportError(null);
+    setGeneralError(null);
+    try {
+      const res = await importRequirementsFile(file, {
+        sheetName,
+        businessDomains: selectedDomains,
+      });
+      setExcelImportResult(res);
+    } catch (err: any) {
+      setExcelImportError(err?.message || 'Failed to upload and analyze requirements file');
+      setExcelImportResult(null);
+    } finally {
+      setIsImportingExcel(false);
+    }
+  };
+
+  const handleProceedImportedFieldsToStep2 = (result: ExcelImportResponse) => {
+    const importedFields: ExtractedField[] = (result.analysis?.required_fields || []).map((rf) => ({
+      name: rf.name,
+      variants: rf.variants && rf.variants.length > 0 ? rf.variants : [rf.name],
+      field_type: rf.field_type || 'DIRECT',
+      underlying_concepts: rf.underlying_concepts || [],
+      calculation_approach: rf.calculation_approach || '',
+      concept: rf.concept,
+      semantic_type: rf.semantic_type,
+      classification: rf.classification,
+      suggested_sap_table: rf.suggested_sap_table,
+      suggested_sap_field: rf.suggested_sap_field,
+      verification_status: rf.verification_status,
+      origin: rf.origin,
+      evidence: rf.evidence,
+      validation_note: rf.validation_note,
+      source_requirement_id: rf.source_requirement_id,
+      req_number: rf.req_number,
+      source_sheet: rf.source_sheet,
+      source_row_number: rf.source_row_number,
+    }));
+    if (importedFields.length === 0) {
+      setExcelImportError('No required fields were extracted from the uploaded file.');
+      return;
+    }
+
+    const paragraphSummary = (result.analysis?.requirement_results || [])
+      .map((rr) => rr.paragraph_text)
+      .filter(Boolean)
+      .join('\n\n');
+    if (paragraphSummary) {
+      setRequirementText(paragraphSummary);
+    }
+    setRequiredFields(importedFields);
+    const checks: Record<string, boolean> = {};
+    importedFields.forEach((f) => {
+      checks[f.name] = true;
+    });
+    setCheckedFields(checks);
+    setActiveStep(1); // Hand off cleanly to existing Step 2 (HITL Gate 1) -> Step 3 (Discovery)
   };
 
   // Step 1: Search by SAP Table Lineage Handler
@@ -2433,6 +2560,8 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
             <div className="flex items-center gap-2.5">
               {intakeMode === 'NATURAL_LANGUAGE' ? (
                 <Sparkles className="w-5 h-5 text-[#0A6ED1]" />
+              ) : intakeMode === 'EXCEL_UPLOAD' ? (
+                <FileSpreadsheet className="w-5 h-5 text-[#0A6ED1]" />
               ) : (
                 <Table className="w-5 h-5 text-[#00A878]" />
               )}
@@ -2440,18 +2569,22 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
                 <h2 className="text-base font-bold text-[#0F2747]">
                   {intakeMode === 'NATURAL_LANGUAGE'
                     ? 'Step 1 — Business Requirement & Domain Selection'
+                    : intakeMode === 'EXCEL_UPLOAD'
+                    ? 'Step 1 — Upload Excel / CSV Requirements'
                     : 'Step 1 — Search CDS Views by SAP Table'}
                 </h2>
                 <p className="text-xs text-[#5F7187]">
                   {intakeMode === 'NATURAL_LANGUAGE'
                     ? 'Enter your natural-language business requirement and select applicable SAP functional domains.'
+                    : intakeMode === 'EXCEL_UPLOAD'
+                    ? 'Upload a .xlsx or .csv requirement sheet to parse each row independently into SAP fields and validation status.'
                     : 'Find extraction-enabled CDS views that directly use the selected transparent SAP tables.'}
                 </p>
               </div>
             </div>
 
             {/* Segmented Mode Toggle */}
-            <div className="inline-flex p-1 bg-[#F4F8FC] border border-[#D9E4F0] rounded-xl self-start sm:self-auto">
+            <div className="inline-flex flex-wrap p-1 bg-[#F4F8FC] border border-[#D9E4F0] rounded-xl self-start sm:self-auto gap-0.5">
               <button
                 type="button"
                 onClick={() => setIntakeMode('NATURAL_LANGUAGE')}
@@ -2463,6 +2596,18 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 Natural Language
+              </button>
+              <button
+                type="button"
+                onClick={() => setIntakeMode('EXCEL_UPLOAD')}
+                className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  intakeMode === 'EXCEL_UPLOAD'
+                    ? 'bg-white text-[#0A6ED1] shadow-xs'
+                    : 'text-[#5F7187] hover:text-[#0F2747]'
+                }`}
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                Upload Excel / CSV
               </button>
               <button
                 type="button"
@@ -2540,6 +2685,26 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
                 </button>
               </div>
             </div>
+          )}
+
+          {/* INTAKE MODE A2: UPLOAD EXCEL / CSV */}
+          {intakeMode === 'EXCEL_UPLOAD' && (
+            <RequirementImportPanel
+              selectedDomains={selectedDomains}
+              availableDomains={AVAILABLE_DOMAINS}
+              onToggleDomain={toggleDomain}
+              selectedFile={uploadedReqFile}
+              onFileChange={(file) => {
+                setUploadedReqFile(file);
+                setExcelImportResult(null);
+              }}
+              importResult={excelImportResult}
+              isUploading={isImportingExcel}
+              uploadError={excelImportError}
+              onUploadError={setExcelImportError}
+              onAnalyzeUpload={handleAnalyzeExcelUpload}
+              onProceedToFields={handleProceedImportedFieldsToStep2}
+            />
           )}
 
           {/* INTAKE MODE B: SEARCH BY SAP TABLE */}
@@ -3774,6 +3939,39 @@ export const RecentPipelines: React.FC<Props> = ({ onPipelineExecuted, onDecisio
                   </div>
 
                   {/* Underlying Concepts & Approach for Calculated/Derived Fields (Change 3) */}
+                  {(field.suggested_sap_table || field.suggested_sap_field || field.verification_status) && (
+                    <div className="text-[11px] bg-white border border-[#D9E4F0] p-2 rounded-lg space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span className="font-mono text-[#0F2747]">
+                          {field.suggested_sap_table ? `${field.suggested_sap_table}` : 'Unmapped table'}
+                          {field.suggested_sap_field ? ` • ${field.suggested_sap_field}` : ''}
+                        </span>
+                        {field.verification_status && (
+                          <span
+                            className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${
+                              field.verification_status === 'VERIFIED_IN_CATALOG' ||
+                              field.verification_status === 'VERIFIED_IN_ADT'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                                : field.verification_status === 'PARTIAL'
+                                ? 'bg-sky-50 text-sky-700 border-sky-300'
+                                : 'bg-amber-50 text-amber-800 border-amber-300'
+                            }`}
+                          >
+                            {field.verification_status}
+                          </span>
+                        )}
+                      </div>
+                      {(field.source_requirement_id || field.req_number) && (
+                        <div className="text-[10px] text-[#5F7187] font-mono">
+                          Source Requirement: {field.source_requirement_id || field.req_number}
+                        </div>
+                      )}
+                      {field.validation_note && (
+                        <div className="text-[10px] text-amber-800">{field.validation_note}</div>
+                      )}
+                    </div>
+                  )}
+
                   {field.underlying_concepts && field.underlying_concepts.length > 0 && (
                     <div className="text-[11px] text-purple-800 bg-purple-50 border border-purple-200 p-2 rounded-lg space-y-1">
                       <div>
