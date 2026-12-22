@@ -758,9 +758,34 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
     }
   }, [step, adtStatus, isLoadingADT, handleLoadADTStatus]);
 
-  const handlePushToADT = async () => {
-    if (!pushConfirmed || !cubeDDL || !queryDDL) return;
+  const syncCubeName = (nextName: string) => {
+    const clean = nextName.toUpperCase();
+    setCubeName(clean);
+    setPushConfirmed(false);
+    if (clean && cubeDDL) {
+      setCubeDDL((prev) => prev.replace(/\b(define\s+(?:root\s+)?view\s+entity\s+)[A-Z0-9_/]+/i, `$1${clean}`));
+    }
+    if (clean && queryDDL) {
+      setQueryDDL((prev) => prev.replace(/\b(as\s+projection\s+on\s+)[A-Z0-9_/]+/i, `$1${clean}`));
+    }
+  };
+
+  const syncQueryName = (nextName: string) => {
+    const clean = nextName.toUpperCase();
+    setQueryName(clean);
+    setPushConfirmed(false);
+    if (clean && queryDDL) {
+      setQueryDDL((prev) => prev.replace(/\b(define\s+(?:transient\s+|root\s+)?view\s+entity\s+)[A-Z0-9_/]+/i, `$1${clean}`));
+    }
+  };
+
+  const handlePushToADT = async (mode: 'CUBE_ONLY' | 'QUERY_ONLY' | 'BOTH' = 'BOTH') => {
+    if (!pushConfirmed) return;
+    if (mode === 'CUBE_ONLY' && !cubeDDL) return;
+    if (mode === 'QUERY_ONLY' && !queryDDL) return;
+    if (mode === 'BOTH' && (!cubeDDL || !queryDDL)) return;
     setIsPushing(true);
+    setPushResult(null);
     setErrorBanner(null);
     setInfoBanner(null);
     try {
@@ -775,6 +800,7 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
         query_description: String(llmPlan?.architecture_summary || 'Analytical Query').slice(0, 60),
         activate: activateOnPush,
         confirmed: true,
+        deployment_mode: mode,
       });
       setPushResult(res);
       if (res.success) {
@@ -1941,7 +1967,7 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
                 <input
                   type="text"
                   value={cubeName}
-                  onChange={(e) => setCubeName(e.target.value.toUpperCase())}
+                  onChange={(e) => syncCubeName(e.target.value.toUpperCase())}
                   className="w-full rounded-xl border border-[#D9E4F0] bg-[#F4F8FC] px-3 py-2 font-mono"
                 />
               </div>
@@ -1950,7 +1976,7 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
                 <input
                   type="text"
                   value={queryName}
-                  onChange={(e) => setQueryName(e.target.value.toUpperCase())}
+                  onChange={(e) => syncQueryName(e.target.value.toUpperCase())}
                   className="w-full rounded-xl border border-[#D9E4F0] bg-[#F4F8FC] px-3 py-2 font-mono"
                 />
               </div>
@@ -1997,7 +2023,7 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
                   onChange={(e) => setActivateOnPush(e.target.checked)}
                   className="rounded border-[#D9E4F0]"
                 />
-                Activate Cube and Query immediately in SAP DEV after upload
+                Activate selected CDS objects immediately in SAP DEV after upload
               </label>
               <label className="flex items-center gap-2 cursor-pointer font-medium">
                 <input
@@ -2006,7 +2032,7 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
                   onChange={(e) => setPushConfirmed(e.target.checked)}
                   className="rounded border-[#D9E4F0]"
                 />
-                I reviewed the generated ABAP CDS code and confirm pushing both objects to SAP DEV.
+                I reviewed the generated ABAP CDS code and confirm pushing the selected objects to SAP DEV.
               </label>
             </div>
 
@@ -2029,23 +2055,57 @@ export const AnalyticalCDSWorkflowPanel: React.FC<Props> = ({
                   <Download className="w-3.5 h-3.5" /> Query .ddls
                 </button>
               </div>
-              <button
-                type="button"
-                disabled={
-                  isPushing ||
-                  !pushConfirmed ||
-                  !cubeDDL ||
-                  !queryDDL ||
-                  !transportRequest.trim() ||
-                  !sapPackage.trim() ||
-                  adtStatus?.write_enabled === false
-                }
-                onClick={() => void handlePushToADT()}
-                className="px-6 py-2.5 rounded-xl bg-[#00A878] hover:bg-[#00A878]/90 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs transition"
-              >
-                {isPushing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
-                {isPushing ? 'Pushing to Eclipse ADT...' : 'Push Cube & Query to Eclipse'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={
+                    isPushing ||
+                    !pushConfirmed ||
+                    !cubeDDL ||
+                    !transportRequest.trim() ||
+                    !sapPackage.trim() ||
+                    adtStatus?.write_enabled === false
+                  }
+                  onClick={() => void handlePushToADT('CUBE_ONLY')}
+                  className="px-4 py-2.5 rounded-xl bg-[#0F2747] hover:bg-[#0F2747]/90 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs transition"
+                >
+                  {isPushing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  Push Cube Only
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isPushing ||
+                    !pushConfirmed ||
+                    !queryDDL ||
+                    !transportRequest.trim() ||
+                    !sapPackage.trim() ||
+                    adtStatus?.write_enabled === false
+                  }
+                  onClick={() => void handlePushToADT('QUERY_ONLY')}
+                  className="px-4 py-2.5 rounded-xl bg-[#1D4ED8] hover:bg-[#1D4ED8]/90 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs transition"
+                >
+                  {isPushing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  Push Query Only
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isPushing ||
+                    !pushConfirmed ||
+                    !cubeDDL ||
+                    !queryDDL ||
+                    !transportRequest.trim() ||
+                    !sapPackage.trim() ||
+                    adtStatus?.write_enabled === false
+                  }
+                  onClick={() => void handlePushToADT('BOTH')}
+                  className="px-5 py-2.5 rounded-xl bg-[#00A878] hover:bg-[#00A878]/90 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-2 shadow-xs transition"
+                >
+                  {isPushing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Upload className="w-4 h-4" />}
+                  {isPushing ? 'Pushing to Eclipse ADT...' : 'Push Both Cube & Query'}
+                </button>
+              </div>
             </div>
 
             {/* Push Status Cards */}

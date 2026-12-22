@@ -408,15 +408,43 @@ class SAPADTClient:
                     keepalive_expiry=15.0,
                 )
 
-                self._session = httpx.AsyncClient(
-                    base_url=base_url,
-                    verify=verify_ssl,
-                    http2=False,  # Strictly HTTP/1.1: SAP NetWeaver ICF does not support HTTP/2 multiplexing
-                    follow_redirects=False,
-                    timeout=timeout,
-                    limits=limits,
-                    auth=self._get_auth_tuple(),
-                )
+                internal_ip = (getattr(self.settings, "SAP_INTERNAL_IP", None) or "").strip()
+                client_kwargs: Dict[str, Any] = {
+                    "base_url": base_url,
+                    "verify": verify_ssl,
+                    "http2": False,  # Strictly HTTP/1.1: SAP NetWeaver ICF does not support HTTP/2 multiplexing
+                    "follow_redirects": False,
+                    "timeout": timeout,
+                    "limits": limits,
+                    "auth": self._get_auth_tuple(),
+                    "trust_env": False,  # Bypass corporate HTTP_PROXY/HTTPS_PROXY for internal SAP routing
+                }
+                if internal_ip and httpcore is not None:
+                    from urllib.parse import urlparse
+                    parsed = urlparse(base_url)
+                    if parsed.hostname:
+                        class _SAPInternalIPBackend(httpcore.AsyncNetworkBackend):
+                            def __init__(self, target_host: str, ip: str) -> None:
+                                self._inner = httpcore.AnyIOBackend()
+                                self._target_host = target_host.lower()
+                                self._ip = ip
+
+                            async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> Any:
+                                dest = self._ip if host.lower() == self._target_host else host
+                                return await self._inner.connect_tcp(dest, port, **kwargs)
+
+                            async def connect_unix_socket(self, path: str, **kwargs: Any) -> Any:
+                                return await self._inner.connect_unix_socket(path, **kwargs)
+
+                            async def sleep(self, seconds: float) -> None:
+                                await self._inner.sleep(seconds)
+
+                        transport = httpx.AsyncHTTPTransport(verify=verify_ssl, http2=False, limits=limits)
+                        transport._pool._network_backend = _SAPInternalIPBackend(parsed.hostname, internal_ip)
+                        client_kwargs["transport"] = transport
+                        logger.info("SAP ADT routing TCP via SAP_INTERNAL_IP=%s (SNI/Host=%s)", internal_ip, parsed.netloc)
+
+                self._session = httpx.AsyncClient(**client_kwargs)
 
             return self._session
 

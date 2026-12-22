@@ -86,6 +86,10 @@ class Settings(BaseSettings):
         default="",
         description="Base URL of SAP host e.g. https://s4dev.company.corp:44300",
     )
+    SAP_INTERNAL_IP: Optional[str] = Field(
+        default=None,
+        description="Optional internal SAP server IP for direct TCP routing while preserving TLS SNI and Host header",
+    )
     SAP_AUTH_TYPE: str = Field(
         default="basic",
         description="Authentication mechanism: 'basic' or 'token' (configurable, not hard-coded protocol requirement)",
@@ -121,13 +125,17 @@ class Settings(BaseSettings):
 
     # Gemini semantic mapping (API key must come from environment/.env)
     GEMINI_API_KEY: SecretStr = Field(default=SecretStr(""), description="Gemini API key")
-    GEMINI_MODEL: str = "gemini-3.6-flash"
+    GEMINI_MODEL: str = "gemini-3.8-flash"
     GEMINI_FALLBACK_MODELS: Union[str, List[str]] = [
-        "gemini-3.5-flash-lite",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
         "gemini-3.5-flash",
-        "gemini-3.5-pro",
-        "gemini-3.0-flash",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+        "gemini-pro-latest",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-pro-preview",
     ]
     GEMINI_TIMEOUT_SECONDS: int = 20
 

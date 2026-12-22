@@ -1042,7 +1042,10 @@ class LLMAnalyticalValidateRequest(BaseModel):
     sap_release: Optional[str] = None
 
 
+from typing import Literal
+
 class PushAnalyticalToADTRequest(BaseModel):
+    deployment_mode: Literal["CUBE_ONLY", "QUERY_ONLY", "BOTH"]
     cube_name: str = Field(..., min_length=3, max_length=30)
     cube_ddl: str = Field(..., min_length=10)
     query_name: str = Field(..., min_length=3, max_length=30)
@@ -1212,15 +1215,18 @@ async def _push_one_ddls(
         "errors": [],
     }
 
-    already_exists = False
-    try:
-        await client.get_ddl_source(name)
-        already_exists = True
-    except SAPNotFoundError:
-        already_exists = False
-
-    if already_exists:
-        steps["errors"].append(f"CDS object '{name}' already exists in SAP DEV; choose a new Z*/Y* name.")
+    from src.services.existing_cds_handler import check_existing_cds_state, rename_cube_and_query, resolve_deployment_targets
+    existing_state = await check_existing_cds_state(client, name, ddl_source)
+    if existing_state["status"] == "ALREADY_ACTIVE_VERIFIED":
+        steps["existing_state"] = existing_state
+        steps["source_verified"] = True
+        steps["activated"] = True
+        return {**steps, "success": True, "reused_existing": True}
+    if existing_state["status"] == "SOURCE_DIFFERS":
+        steps["existing_state"] = existing_state
+        steps["errors"].append(
+            f"CDS object '{name}' already exists in SAP with different source; explicit Update Existing CDS approval required."
+        )
         return {**steps, "success": False}
 
     shell = await client.create_ddls_shell(
@@ -1265,7 +1271,7 @@ async def _push_one_ddls(
                 logger.warning("Failed to unlock %s: %s", name, unlock_exc)
 
     readback = await client.get_ddl_source(name)
-    steps["source_verified"] = (name in readback) or (norm(readback) == norm(ddl_source))
+    steps["source_verified"] = norm(readback) == norm(ddl_source)
 
     if activate:
         act_res = await client.activate_ddls_object(name, review_package=approval)
@@ -1293,6 +1299,7 @@ async def _push_one_ddls(
 )
 async def push_analytical_cds_to_adt(payload: PushAnalyticalToADTRequest):
     from src.sap.adt_client import SAPADTClient
+    from src.services.existing_cds_handler import resolve_deployment_targets
 
     if not payload.confirmed:
         raise HTTPException(
@@ -1340,25 +1347,46 @@ async def push_analytical_cds_to_adt(payload: PushAnalyticalToADTRequest):
                 detail={"code": "TRANSPORT_INELIGIBLE", "message": f"Transport '{transport}' is not an eligible modifiable Workbench request."},
             )
 
-        cube_result = await _push_one_ddls(
-            client,
-            settings,
-            view_name=cube_name,
-            ddl_source=payload.cube_ddl,
-            package=package,
-            transport=transport,
-            description=payload.cube_description,
-            activate=payload.activate,
-            approval=approval,
-        )
-        if not cube_result["success"]:
+        targets = resolve_deployment_targets(payload.deployment_mode, cube_name, query_name)
+        if targets["write_cube"]:
+            cube_result = await _push_one_ddls(
+                client,
+                settings,
+                view_name=cube_name,
+                ddl_source=payload.cube_ddl,
+                package=package,
+                transport=transport,
+                description=payload.cube_description,
+                activate=payload.activate,
+                approval=approval,
+            )
+            if not cube_result["success"]:
+                return {
+                    "success": False,
+                    "package": package,
+                    "transport_request": transport,
+                    "cube": cube_result,
+                    "query": None,
+                    "message": f"Cube '{cube_name}' push/activation did not complete; Query '{query_name}' was not pushed.",
+                }
+        else:
+            # QUERY_ONLY: read-only verification of referenced Cube
+            cube_src = await client.get_ddl_source(cube_name)
+            if not cube_src or not cube_src.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail={"code": "CUBE_DEPENDENCY_MISSING", "message": f"Referenced Cube '{cube_name}' source could not be verified in SAP."},
+                )
+            cube_result = {"success": True, "status": "DEPENDENCY_VERIFIED", "reused_existing": True}
+
+        if not targets["write_query"]:
             return {
-                "success": False,
+                "success": True,
                 "package": package,
                 "transport_request": transport,
                 "cube": cube_result,
-                "query": None,
-                "message": f"Cube '{cube_name}' push/activation did not complete; Query '{query_name}' was not pushed.",
+                "query": {"success": True, "status": "NOT_SELECTED"},
+                "message": f"Cube '{cube_name}' processed (CUBE_ONLY).",
             }
 
         query_result = await _push_one_ddls(

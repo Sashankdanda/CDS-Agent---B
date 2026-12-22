@@ -978,6 +978,7 @@ export async function fetchAnalyticalADTStatus(): Promise<{
 }
 
 export async function pushAnalyticalToADT(payload: {
+  deployment_mode: 'CUBE_ONLY' | 'QUERY_ONLY' | 'BOTH';
   cube_name: string;
   cube_ddl: string;
   query_name: string;

@@ -560,7 +560,7 @@ Return JSON strictly conforming to this schema:
         prompt = f"""You are a Principal SAP ABAP CDS Developer writing PERFECT, ADT-activatable ABAP CDS DDL for SAP S/4HANA {sap_release} (Clean Core View Entities).
 Generate BOTH:
 1. Cube Layer: `{cube_name}`
-2. Consumption Analytical Query Layer: `{query_name}`
+2. Consumption Analytical Query Layer: `{query_name}` (MUST ONLY reference fields exposed by `{cube_name}` and bind all `{cube_name}` parameters; NEVER invent SalesOrder/Customer/Material/OrderQuantity if the Cube exposes BillingDocument/SoldToParty/Product/BillingQuantity).
 
 STRICT SAP ABAP CDS {sap_release} SYNTAX RULES (ZERO VIOLATIONS):
 
