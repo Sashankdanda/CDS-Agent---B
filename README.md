@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # SAP CDS Intelligence & Automation Platform
 
 > **An AI-powered enterprise platform that accepts natural-language SAP business/data requirements, discovers relevant Core Data Services (CDS) views, tables, and associations in SAP S/4HANA, and recommends: `REUSE` → `EXTEND` → `CREATE`.**
@@ -140,3 +141,6 @@ npm run dev
 ```
 Frontend UI will be accessible at: `http://localhost:5173`.
 "# cds-agent-domain-wise" 
+=======
+# CDS-Agent---B
+>>>>>>> 6b736ec98e00aec1e2ded15ba2a0f63a163872f6
